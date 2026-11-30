@@ -64,7 +64,9 @@ pub(crate) fn generate_random_key_material() -> Result<[u8; 32]> {
 }
 
 pub(crate) fn generate_ed25519_signing_key() -> SigningKey {
-    SigningKey::generate(&mut rand::rngs::OsRng)
+    let mut seed = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut seed);
+    SigningKey::from_bytes(&seed)
 }
 
 pub(crate) fn write_keyfile(path: &str, key_hex: &str, force: bool) -> Result<()> {

@@ -167,12 +167,18 @@ fn parse_authenticator_value(value: &[u8]) -> Option<Signature> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rand::rngs::OsRng;
+    use rand::{rngs::OsRng, RngCore};
     use tzap_core::format::{FORMAT_VERSION, ROOT_AUTH_SPEC_ID, ROOT_AUTH_SPEC_ID_V45, VOLUME_FORMAT_REV, VOLUME_FORMAT_REV_45};
+
+    fn random_signing_key() -> SigningKey {
+        let mut seed = [0u8; 32];
+        OsRng.fill_bytes(&mut seed);
+        SigningKey::from_bytes(&seed)
+    }
 
     #[test]
     fn ed25519_authenticator_value_round_trips_strict_profile() {
-        let signing_key = SigningKey::generate(&mut OsRng);
+        let signing_key = random_signing_key();
         let public_key = signing_key.verifying_key().to_bytes();
         let signing_input = [7u8; 64];
         let value = authenticator_value(&signing_key, &signing_input);
@@ -197,7 +203,7 @@ mod tests {
 
     #[test]
     fn typed_core_bridge_round_trips_footer() {
-        let signing_key = SigningKey::generate(&mut OsRng);
+        let signing_key = random_signing_key();
         let public_key = signing_key.verifying_key().to_bytes();
         let request = RootAuthSigningRequest { root_auth_spec_id: ROOT_AUTH_SPEC_ID, archive_uuid: [1; 16], session_id: [2; 16], archive_root: [3; 32] };
         let value = authenticator_value_for_request(&signing_key, &request);
@@ -251,7 +257,7 @@ mod tests {
 
     #[test]
     fn strict_profile_negatives_all_rejected_as_invalid() {
-        let signing_key = SigningKey::generate(&mut OsRng);
+        let signing_key = random_signing_key();
         let public_key = signing_key.verifying_key().to_bytes();
         let request = RootAuthSigningRequest { root_auth_spec_id: ROOT_AUTH_SPEC_ID, archive_uuid: [1; 16], session_id: [2; 16], archive_root: [3; 32] };
         let footer = footer_for_request(&signing_key, &request);
@@ -298,7 +304,7 @@ mod tests {
     #[test]
     fn type_one_identity_length_mismatch_is_invalid() {
         // §10.6: signer_identity_type 1 requires exactly 32 identity bytes.
-        let signing_key = SigningKey::generate(&mut OsRng);
+        let signing_key = random_signing_key();
         let request = RootAuthSigningRequest { root_auth_spec_id: ROOT_AUTH_SPEC_ID, archive_uuid: [1; 16], session_id: [2; 16], archive_root: [3; 32] };
         let mut footer = footer_for_request(&signing_key, &request);
         footer.signer_identity_bytes = vec![0x42; 16];
@@ -310,7 +316,7 @@ mod tests {
 
     #[test]
     fn v45_footer_uses_core_archive_root_and_rejects_wrong_spec_id() {
-        let signing_key = SigningKey::generate(&mut OsRng);
+        let signing_key = random_signing_key();
         let public_key = signing_key.verifying_key().to_bytes();
         let request = RootAuthSigningRequest { root_auth_spec_id: ROOT_AUTH_SPEC_ID_V45, archive_uuid: [1; 16], session_id: [2; 16], archive_root: [3; 32] };
         let value = authenticator_value_for_request(&signing_key, &request);
@@ -352,7 +358,7 @@ mod tests {
 
     #[test]
     fn rejects_malformed_authenticator_value() {
-        let signing_key = SigningKey::generate(&mut OsRng);
+        let signing_key = random_signing_key();
         let public_key = signing_key.verifying_key().to_bytes();
         let signing_input = [9u8; 64];
         let mut value = authenticator_value(&signing_key, &signing_input);
@@ -374,9 +380,9 @@ mod tests {
 
     #[test]
     fn rejects_trusted_key_mismatch_with_embedded_identity() {
-        let signing_key = SigningKey::generate(&mut OsRng);
+        let signing_key = random_signing_key();
         let public_key = signing_key.verifying_key().to_bytes();
-        let other_key = SigningKey::generate(&mut OsRng);
+        let other_key = random_signing_key();
         let signing_input = [11u8; 64];
         let value = authenticator_value(&signing_key, &signing_input);
         let input = Ed25519RootAuthVerifierInput {
@@ -395,7 +401,7 @@ mod tests {
 
     #[test]
     fn verifies_type_zero_only_with_trusted_key_and_empty_identity() {
-        let signing_key = SigningKey::generate(&mut OsRng);
+        let signing_key = random_signing_key();
         let public_key = signing_key.verifying_key().to_bytes();
         let signing_input = [13u8; 64];
         let value = authenticator_value(&signing_key, &signing_input);
@@ -420,7 +426,7 @@ mod tests {
 
     #[test]
     fn rejects_unsupported_identity_even_with_trusted_key() {
-        let signing_key = SigningKey::generate(&mut OsRng);
+        let signing_key = random_signing_key();
         let public_key = signing_key.verifying_key().to_bytes();
         let signing_input = [15u8; 64];
         let value = authenticator_value(&signing_key, &signing_input);
