@@ -2661,11 +2661,34 @@ fn windows_junction_round_trips_as_skipped_placeholder_and_exact_reparse_data() 
     let exact_handle = open_windows_metadata_handle(&exact_path).unwrap_or_else(|error| {
         let options =
             SafeExtractionOptions { restore_policy: RestorePolicy::System, allow_degraded: true, system_authorized: true, ..SafeExtractionOptions::default() };
+        let restore_plan = opened.plan_metadata_restore(options).map(|members| {
+            members
+                .into_iter()
+                .map(|(path, diagnostics)| {
+                    (
+                        path,
+                        diagnostics
+                            .into_iter()
+                            .map(|diagnostic| (diagnostic.metadata_class, diagnostic.status.label(), diagnostic.message))
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        });
+        let native_summary = (
+            &specs[0].portable_metadata.native.required_profiles,
+            specs[0].portable_metadata.native.primary_pax_records.keys().collect::<Vec<_>>(),
+            specs[0]
+                .portable_metadata
+                .native
+                .auxiliary_records
+                .iter()
+                .map(|record| (&record.kind, record.payload.len(), record.meta.keys().collect::<Vec<_>>()))
+                .collect::<Vec<_>>(),
+        );
         panic!(
-            "{error}; report={exact_report:#?}; entries={exact_entries:#?}; path_metadata={:?}; plan={:#?}; captured_native={:#?}",
+            "{error}; report={exact_report:#?}; entries={exact_entries:#?}; path_metadata={:?}; plan={restore_plan:#?}; captured_native={native_summary:#?}",
             fs::symlink_metadata(&exact_path),
-            opened.plan_metadata_restore(options),
-            specs[0].portable_metadata.native
         )
     });
     assert_eq!(query_windows_reparse_data(&exact_handle).unwrap(), expected_reparse);
