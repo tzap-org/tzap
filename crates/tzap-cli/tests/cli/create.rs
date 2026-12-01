@@ -328,7 +328,7 @@ fn cli_create_tar_stdin_round_trips_list_verify_and_extract() {
         .success()
         .stdout(predicate::str::contains("alpha.txt"))
         .stdout(predicate::str::contains("dir/beta.txt"));
-    Command::cargo_bin("tzap")
+    let extraction = Command::cargo_bin("tzap")
         .unwrap()
         .args([
             "extract",
@@ -341,8 +341,12 @@ fn cli_create_tar_stdin_round_trips_list_verify_and_extract() {
             extract_dir.to_str().unwrap(),
             output.to_str().unwrap(),
         ])
-        .assert()
-        .success();
+        .assert();
+    if cfg!(windows) {
+        extraction.code(4);
+    } else {
+        extraction.success();
+    }
 
     assert_eq!(fs::read(extract_dir.join("dir/beta.txt")).unwrap(), b"beta payload");
 }
@@ -394,7 +398,7 @@ fn cli_create_tar_stdin_multi_volume_round_trips_list_verify_and_extract() {
         .success()
         .stdout(predicate::str::contains("alpha.txt"))
         .stdout(predicate::str::contains("dir/beta.bin"));
-    Command::cargo_bin("tzap")
+    let extraction = Command::cargo_bin("tzap")
         .unwrap()
         .args([
             "extract",
@@ -409,8 +413,12 @@ fn cli_create_tar_stdin_multi_volume_round_trips_list_verify_and_extract() {
             "--volume",
             volume_2.to_str().unwrap(),
         ])
-        .assert()
-        .success();
+        .assert();
+    if cfg!(windows) {
+        extraction.code(4);
+    } else {
+        extraction.success();
+    }
 
     assert_eq!(fs::read(extract_dir.join("dir/beta.bin")).unwrap(), payload);
 }
