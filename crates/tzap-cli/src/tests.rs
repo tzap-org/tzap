@@ -2629,7 +2629,7 @@ fn windows_junction_round_trips_as_skipped_placeholder_and_exact_reparse_data() 
     assert_eq!(specs[0].entry_kind, SourceEntryKind::ReparseDirectory);
     let master_key = MasterKey::from_raw_key(&[12u8; 32]).unwrap();
     let mut sink = MemoryArchiveSink::default();
-    write_archive_sources_to_sink(
+    let write_summary = write_archive_sources_to_sink(
         &specs,
         &master_key,
         WriterOptions { stripe_width: 1, volume_loss_tolerance: 0, bit_rot_buffer_pct: 0, ..WriterOptions::default() },
@@ -2687,9 +2687,10 @@ fn windows_junction_round_trips_as_skipped_placeholder_and_exact_reparse_data() 
                 .collect::<Vec<_>>(),
         );
         panic!(
-            "{error}; report={exact_report:#?}; entries={exact_entries:#?}; path_metadata={:?}; archive_path={}; index={:?}; plan={restore_plan:#?}; captured_native={native_summary:#?}",
+            "{error}; report={exact_report:#?}; entries={exact_entries:#?}; path_metadata={:?}; archive_path={}; write_outcomes={:#?}; index={:?}; plan={restore_plan:#?}; captured_native={native_summary:#?}",
             fs::symlink_metadata(&exact_path),
             specs[0].archive_path,
+            write_summary.entry_outcomes,
             opened.lookup_index_entry("junction"),
         )
     });
