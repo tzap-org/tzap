@@ -2297,24 +2297,23 @@ pub(crate) fn build_primary_member_layout(
     }
     for (key, timestamp) in [("LIBARCHIVE.creationtime", portable_metadata.created), ("atime", portable_metadata.accessed)] {
         if let Some(timestamp) = timestamp {
-            let value = timestamp.canonical_pax_value()?;
-            if let Some(native_value) = portable_metadata.native.primary_pax_records.get(key) {
-                if native_value != &value {
-                    return Err(FormatError::WriterUnsupported("portable timestamp conflicts with native primary metadata"));
-                }
-            } else {
-                pax_records.insert(key.into(), value);
-                // LIBARCHIVE.creationtime (unlike atime, uid, gid, ...) is
-                // owned by POSIX_PROFILE for these source OSes per
-                // validate_profile_owned_primary_fields's source_profile
-                // match; declaring it without that profile fails the
-                // writer's own round-trip parse. This must stay scoped to
-                // exactly this insertion (not a blanket per-source-OS rule in
-                // portable_primary_pax) since portable-v1-only is a hard
-                // invariant elsewhere, e.g. hardlink aliases.
-                if key == "LIBARCHIVE.creationtime" && crate::entry_metadata::source_os_requires_posix_profile(&portable_metadata.source_os) {
-                    pax_records
-                        .insert("TZAP.metadata.required-profiles".into(), format!("{PORTABLE_PROFILE},{}", crate::entry_metadata::POSIX_PROFILE).into_bytes());
+            if let Ok(value) = timestamp.canonical_pax_value() {
+                if !portable_metadata.native.primary_pax_records.contains_key(key) {
+                    pax_records.insert(key.into(), value);
+                    // LIBARCHIVE.creationtime (unlike atime, uid, gid, ...) is
+                    // owned by POSIX_PROFILE for these source OSes per
+                    // validate_profile_owned_primary_fields's source_profile
+                    // match; declaring it without that profile fails the
+                    // writer's own round-trip parse. This must stay scoped to
+                    // exactly this insertion (not a blanket per-source-OS rule in
+                    // portable_primary_pax) since portable-v1-only is a hard
+                    // invariant elsewhere, e.g. hardlink aliases.
+                    if key == "LIBARCHIVE.creationtime" && crate::entry_metadata::source_os_requires_posix_profile(&portable_metadata.source_os) {
+                        pax_records.insert(
+                            "TZAP.metadata.required-profiles".into(),
+                            format!("{PORTABLE_PROFILE},{}", crate::entry_metadata::POSIX_PROFILE).into_bytes(),
+                        );
+                    }
                 }
             }
         }

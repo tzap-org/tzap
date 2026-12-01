@@ -734,6 +734,10 @@ the native layer (xattrs, ACL, flags) is missing.
 what was collected, not the integrity of what was written: `tzap verify`
 succeeds on these archives, and every member in them is whole.
 
+The cross-backend target for recoverable per-entry errors, including source
+open failures, metadata degradation, and extraction continuation, is documented
+in [`tzap-best-effort-policy.md`](tzap-best-effort-policy.md).
+
 ## Tar metadata profile
 
 The v0.45 CLI create path emits complete `portable-v1` regular-file,

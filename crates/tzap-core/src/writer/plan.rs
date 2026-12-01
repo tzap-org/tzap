@@ -210,7 +210,8 @@ pub(crate) fn plan_payload_stream<S: RegularFileSource>(
         let sparse_extents = file.sparse_extents().map(<[SparseExtent]>::to_vec);
         let source_payload_size =
             sparse_extents.as_deref().map(|extents| sparse_extent_bytes(extents, file.file_data_size())).transpose()?.unwrap_or(file.file_data_size());
-        let portable_metadata = file.portable_metadata();
+        let mut portable_metadata = file.portable_metadata();
+        crate::portable_capture::align_optional_timestamps(&mut portable_metadata);
         let layout = build_primary_member_layout(
             &path,
             entry_kind,

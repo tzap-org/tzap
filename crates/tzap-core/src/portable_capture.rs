@@ -111,7 +111,7 @@ pub fn assemble_portable_file_metadata(
     created: Option<ArchiveTimestamp>,
     accessed: Option<ArchiveTimestamp>,
 ) -> PortableFileMetadata {
-    PortableFileMetadata {
+    let mut metadata = PortableFileMetadata {
         source_os: host_source_os_label().to_owned(),
         source_filesystem: "unknown".to_owned(),
         // A host with no POSIX mode projects one; see `projected_posix_mode`.
@@ -135,6 +135,28 @@ pub fn assemble_portable_file_metadata(
         created,
         accessed,
         native,
+    };
+    align_optional_timestamps(&mut metadata);
+    metadata
+}
+
+/// Keep optional portable timestamps consistent with native primary PAX
+/// records without rejecting an entry. Native values win when they can be
+/// read; malformed or unencodable optional timestamps are omitted.
+pub(crate) fn align_optional_timestamps(metadata: &mut PortableFileMetadata) {
+    for (key, timestamp) in [("LIBARCHIVE.creationtime", &mut metadata.created), ("atime", &mut metadata.accessed)] {
+        if let Some(native_value) = metadata.native.primary_pax_records.get(key) {
+            match crate::entry_metadata::parse_timestamp(native_value) {
+                Ok((seconds, nanoseconds)) => *timestamp = Some(ArchiveTimestamp::new(seconds, nanoseconds)),
+                Err(_) => {
+                    metadata.native.primary_pax_records.remove(key);
+                    *timestamp = None;
+                }
+            }
+        }
+        if timestamp.is_some_and(|value| value.canonical_pax_value().is_err()) {
+            *timestamp = None;
+        }
     }
 }
 
