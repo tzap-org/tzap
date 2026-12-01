@@ -2687,14 +2687,17 @@ fn windows_junction_round_trips_as_skipped_placeholder_and_exact_reparse_data() 
                 .collect::<Vec<_>>(),
         );
         panic!(
-            "{error}; report={exact_report:#?}; entries={exact_entries:#?}; path_metadata={:?}; archive_path={}; archive_bytes={}; volume_len={}; write_outcomes={:#?}; index={:?}; slash_index={:?}; plan={restore_plan:#?}; captured_native={native_summary:#?}",
+            "{error}; report={exact_report:#?}; entries={exact_entries:#?}; path_metadata={:?}; archive_path={}; archive_bytes={}; volume_count={}; volume_len={}; operation_outcome={:?}; write_outcomes={:#?}; index={:?}; slash_index={:?}; all_index={:?}; plan={restore_plan:#?}; captured_native={native_summary:#?}",
             fs::symlink_metadata(&exact_path),
             specs[0].archive_path,
             write_summary.archive_bytes,
+            write_summary.volume_count,
             sink.volumes[0].len(),
+            write_summary.operation_outcome,
             write_summary.entry_outcomes,
             opened.lookup_index_entry("junction"),
             opened.lookup_index_entry("junction/"),
+            opened.list_index_entries(),
         )
     });
     assert_eq!(query_windows_reparse_data(&exact_handle).unwrap(), expected_reparse);
