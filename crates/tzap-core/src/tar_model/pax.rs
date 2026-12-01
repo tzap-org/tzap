@@ -1282,7 +1282,46 @@ pub(crate) fn validate_owned_restore_plan(
     Ok(())
 }
 
-fn restore_path_collision_key(path: &[u8], case_insensitive: bool) -> Vec<u8> {
+/// Validate one entry against an already accepted path set without rescanning
+/// the entire restore plan. Hardlink graph checks stay in
+/// `validate_owned_restore_plan`, after all candidates have been considered.
+pub(crate) fn validate_next_owned_restore_member(
+    member: &OwnedTarMember,
+    selected: &BTreeMap<Vec<u8>, &OwnedTarMember>,
+    options: SafeExtractionOptions,
+    case_insensitive_paths: bool,
+) -> Result<Vec<u8>, FormatError> {
+    plan_owned_member_restore(member, options)?;
+    let key = restore_path_collision_key(&member.path, case_insensitive_paths);
+    if selected.contains_key(&key) {
+        return Err(FormatError::UnsafeArchivePath);
+    }
+
+    let mut ancestor = Vec::new();
+    let components: Vec<_> = key.split(|byte| *byte == b'/').collect();
+    for component in components.iter().take(components.len().saturating_sub(1)) {
+        if !ancestor.is_empty() {
+            ancestor.push(b'/');
+        }
+        ancestor.extend_from_slice(component);
+        if let Some(parent) = selected.get(&ancestor) {
+            if parent.reparse_placeholder || parent.kind != TarEntryKind::Directory {
+                return Err(FormatError::UnsafeArchivePath);
+            }
+        }
+    }
+
+    if member.kind != TarEntryKind::Directory {
+        let mut descendant_prefix = key.clone();
+        descendant_prefix.push(b'/');
+        if selected.range(descendant_prefix.clone()..).next().is_some_and(|(path, _)| path.starts_with(&descendant_prefix)) {
+            return Err(FormatError::UnsafeArchivePath);
+        }
+    }
+    Ok(key)
+}
+
+pub(crate) fn restore_path_collision_key(path: &[u8], case_insensitive: bool) -> Vec<u8> {
     if case_insensitive {
         String::from_utf8_lossy(path).chars().flat_map(char::to_lowercase).collect::<String>().into_bytes()
     } else {

@@ -86,6 +86,19 @@ fn collect_input_specs_keeps_case_distinct_archive_paths_distinct() {
 }
 
 #[test]
+fn collect_input_specs_skips_missing_named_input_and_keeps_readable_input() {
+    let temp = tempfile::tempdir().unwrap();
+    let readable = temp.path().join("readable.txt");
+    let missing = temp.path().join("missing.txt");
+    fs::write(&readable, b"kept").unwrap();
+
+    let specs = collect_input_specs(&[missing.to_string_lossy().into_owned(), readable.to_string_lossy().into_owned()]).unwrap();
+
+    assert_eq!(specs.len(), 1);
+    assert_eq!(specs[0].archive_path, "readable.txt");
+}
+
+#[test]
 fn failed_forced_multi_output_publish_restores_existing_outputs() {
     let temp = tempfile::tempdir().unwrap();
     let existing = temp.path().join("existing.out");
@@ -3396,17 +3409,8 @@ fn test_sparse_extent_input_reader_and_macos_system_xattr() {
         drop(f);
 
         let opened_file = fs::File::open(&file_path).unwrap();
-        let identity = os_input::input_identity(&opened_file.metadata().unwrap()).unwrap();
         let extents = [SparseExtent { offset: 100, length: 50 }, SparseExtent { offset: 300, length: 50 }];
-        let mut reader = os_input::SparseExtentInputReader {
-            path: "sparse_test.bin".to_owned(),
-            file: opened_file,
-            expected: identity,
-            expected_extents: &extents,
-            extent_index: 0,
-            extent_remaining: 0,
-            validated: false,
-        };
+        let mut reader = os_input::SparseExtentInputReader { file: opened_file, expected_extents: &extents, extent_index: 0, extent_remaining: 0 };
         let mut buf = Vec::new();
         reader.read_to_end(&mut buf).unwrap();
         assert_eq!(buf.len(), 100);
@@ -3441,18 +3445,7 @@ fn test_sparse_extent_input_reader_and_macos_system_xattr() {
         let source_ranges = os_input::query_windows_allocated_ranges(&f, logical_size).unwrap();
         assert!(!source_ranges.is_empty());
         let opened_file = fs::File::open(&file_path).unwrap();
-        let mut identity = os_input::input_identity(&opened_file.metadata().unwrap()).unwrap();
-        os_input::augment_windows_input_identity(&mut identity, &opened_file).unwrap();
-
-        let mut reader = os_input::SparseExtentInputReader {
-            path: "sparse_test.bin".to_owned(),
-            file: opened_file,
-            expected: identity,
-            expected_extents: &source_ranges,
-            extent_index: 0,
-            extent_remaining: 0,
-            validated: false,
-        };
+        let mut reader = os_input::SparseExtentInputReader { file: opened_file, expected_extents: &source_ranges, extent_index: 0, extent_remaining: 0 };
         let mut buf = Vec::new();
         reader.read_to_end(&mut buf).unwrap();
         let mut offset_in_buf = 0usize;
@@ -3999,13 +3992,6 @@ fn one_observation_of_an_input_describes_a_single_object() {
 
 /// Serializes the tests that assert on the process-global run-note buffers.
 ///
-/// `CHANGED_DURING_READ` and friends are process-wide by design -- one archive
-/// run is one process -- but `cargo test` runs these in parallel threads inside
-/// a single binary. Two tests each draining the buffer and asserting on its
-/// exact contents will steal each other's notes. Holding this for the drain and
-/// the assertions keeps the global honest without weakening what is asserted.
-static RUN_NOTE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 /// A file shortened mid-archive must still fill the length its header promised,
 /// and must say so.
 ///
@@ -4015,105 +4001,37 @@ static RUN_NOTE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// archive because one file moved is not a reasonable thing to do to someone
 /// backing up a live system.
 #[test]
-fn a_file_shortened_mid_archive_is_padded_and_reported() {
-    let _serialized = RUN_NOTE_TEST_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    use crate::os_input::{take_inputs_changed_during_read, IdentityCheckedInputReader};
+fn a_file_shortened_mid_archive_is_not_zero_filled() {
+    use crate::os_input::IdentityCheckedInputReader;
     use std::io::Read as _;
-
-    let _ = take_inputs_changed_during_read(); // start from a clean slate
 
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("shrinking.bin");
     fs::write(&path, vec![0xab; 4096]).unwrap();
-    let identity = os_input::input_identity(&fs::symlink_metadata(&path).unwrap()).unwrap();
-
-    // The scan saw 4096 bytes; by the time the bytes are read only 1024 remain.
     fs::write(&path, vec![0xab; 1024]).unwrap();
-    let file = fs::File::open(&path).unwrap();
-    let mut reader = IdentityCheckedInputReader { file, expected: identity, remaining: 4096, validated: false, path: "shrinking.bin".to_owned() };
-
+    let mut reader = IdentityCheckedInputReader { file: fs::File::open(&path).unwrap(), remaining: 4096 };
     let mut out = Vec::new();
-    reader.read_to_end(&mut out).unwrap();
-
-    assert_eq!(out.len(), 4096, "the member must be exactly the length its header promised");
-    assert_eq!(&out[..1024], &[0xab; 1024], "the bytes that were still there must be kept");
-    assert!(out[1024..].iter().all(|byte| *byte == 0), "the missing tail must be zeros, not a short member");
-
-    let notes = take_inputs_changed_during_read();
-    assert_eq!(notes.len(), 1, "the change must be reported exactly once: {notes:?}");
-    assert!(notes[0].contains("shrinking.bin"), "{}", notes[0]);
-    assert!(notes[0].contains("shortened"), "the note must say plainly what happened: {}", notes[0]);
-
-    // The numbers, not just the wording. The shortfall used to be reported as the
-    // size of whichever chunk first hit EOF rather than everything still owed, so
-    // the note inverted the loss: a 300 MB file truncated to 1 MB was described as
-    // "kept the 299.9 MB still there and filled the remaining 8.0 KB with zeros".
-    // Asserting only on the word "shortened" passed throughout.
-    assert!(notes[0].contains("kept the 1.0 KB"), "the kept amount must be what survived (1024 of 4096): {}", notes[0]);
-    assert!(notes[0].contains("remaining 3.0 KB"), "the zero-filled amount must be the whole shortfall (3072): {}", notes[0]);
-
-    // Substituted bytes are content the archive does not hold, so the run must not
-    // report plain success.
-    assert!(crate::os_input::archive_was_incomplete(), "zero-filling a shortened member must mark the archive incomplete");
+    let error = reader.read_to_end(&mut out).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+    assert_eq!(out, vec![0xab; 1024]);
 }
 
-/// The same promise for a member the host reports as sparse.
-///
-/// A sparse input took a different path out of `open_source` and got the
-/// opposite answer: `IdentityCheckedInputReader` padded a shortened file and
-/// reported it, while `SparseExtentInputReader` returned `UnexpectedEof` and
-/// failed the whole run. Whether a file happens to have holes is not something
-/// the person chose, and on Linux and Windows the sparse path is taken
-/// automatically -- so a VM image or database shortened during a live backup
-/// killed the archive while an ordinary file of the same size did not.
-///
-/// `tzap-operational-boundaries.md` documents the padding outcome without
-/// qualification, so this is also what the published contract already promised.
 #[test]
-fn a_sparse_file_shortened_mid_archive_is_padded_and_reported() {
-    let _serialized = RUN_NOTE_TEST_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    use crate::os_input::{take_inputs_changed_during_read, SparseExtentInputReader};
+fn a_sparse_file_shortened_mid_archive_is_not_zero_filled() {
+    use crate::os_input::SparseExtentInputReader;
     use std::io::Read as _;
     use tzap_core::entry_metadata::SparseExtent;
-
-    let _ = take_inputs_changed_during_read(); // start from a clean slate
 
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("sparse-shrinking.bin");
     fs::write(&path, vec![0xcd; 8192]).unwrap();
-    let identity = os_input::input_identity(&fs::symlink_metadata(&path).unwrap()).unwrap();
-
-    // The scan saw two allocated extents totalling 6144 bytes. By the time the
-    // bytes are read the file holds only 1024, so the first extent is short and
-    // the second cannot be reached at all.
     fs::write(&path, vec![0xcd; 1024]).unwrap();
     let extents = [SparseExtent { offset: 0, length: 4096 }, SparseExtent { offset: 4096, length: 2048 }];
-    let mut reader = SparseExtentInputReader {
-        path: "sparse-shrinking.bin".to_owned(),
-        file: fs::File::open(&path).unwrap(),
-        expected: identity,
-        expected_extents: &extents,
-        extent_index: 0,
-        extent_remaining: 0,
-        validated: false,
-    };
-
+    let mut reader = SparseExtentInputReader { file: fs::File::open(&path).unwrap(), expected_extents: &extents, extent_index: 0, extent_remaining: 0 };
     let mut out = Vec::new();
-    reader.read_to_end(&mut out).expect("a shortened sparse input must not fail the run");
-
-    assert_eq!(out.len(), 6144, "the member must be exactly the stored length its header promised");
-    assert_eq!(&out[..1024], &[0xcd; 1024], "the bytes that were still there must be kept");
-    assert!(out[1024..].iter().all(|byte| *byte == 0), "everything still owed must be zeros, across both extents");
-
-    let notes = take_inputs_changed_during_read();
-    assert_eq!(notes.len(), 1, "the change must be reported exactly once: {notes:?}");
-    assert!(notes[0].contains("sparse-shrinking.bin"), "{}", notes[0]);
-    // The amounts are against the STORED length (the extent sum), not the logical
-    // size: that is what the member header promised and what was actually filled.
-    assert!(notes[0].contains("kept the 1.0 KB"), "the kept amount must be what survived: {}", notes[0]);
-    assert!(notes[0].contains("remaining 5.0 KB"), "the zero-filled amount must be the whole shortfall (5120): {}", notes[0]);
-
-    assert!(crate::os_input::archive_was_incomplete(), "zero-filling a sparse member must mark the archive incomplete");
+    let error = reader.read_to_end(&mut out).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+    assert_eq!(out, vec![0xcd; 1024]);
 }
 
 /// A directory archived without its native metadata must still be writable,

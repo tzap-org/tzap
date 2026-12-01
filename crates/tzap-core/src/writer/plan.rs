@@ -222,6 +222,8 @@ pub(crate) fn plan_payload_stream<S: RegularFileSource>(
             file.mtime(),
             &portable_metadata,
         )?;
+        let file_entry_flags = layout.file_entry_flags;
+        let metadata_omissions = layout.metadata_omissions.clone();
         let member_start = tar_total_size;
         let member_group_size = primary_member_layout_size(&layout, source_payload_size)?;
         let mut reader = StreamingMemberReader::from_source(file, &portable_metadata, layout, source_payload_size)?;
@@ -236,13 +238,15 @@ pub(crate) fn plan_payload_stream<S: RegularFileSource>(
             mode: file.mode(),
             mtime: file.mtime(),
             portable_metadata,
+            file_entry_flags,
+            metadata_omissions,
         });
         let mut member_offset = 0u64;
         while member_offset < member_group_size {
             let remaining = member_group_size - member_offset;
             let max_chunk = remaining.min(options.chunk_size as u64);
             let mut chunk = vec![0u8; to_usize_writer(max_chunk, "payload chunk")?];
-            reader.read_exact(&mut chunk).map_err(ArchiveWriteError::Io)?;
+            reader.read_exact(&mut chunk).map_err(|error| ArchiveWriteError::source_read(file.archive_path(), error, false))?;
             let mut chunk_len = chunk.len();
             let frame = loop {
                 let candidate = &chunk[..chunk_len];
@@ -844,6 +848,19 @@ pub(crate) fn emit_writer_plan_suffix<O: ArchiveWriteSink>(
         0
     };
 
+    let entry_outcomes = plan
+        .tar_members
+        .iter()
+        .filter(|member| !member.metadata_omissions.is_empty())
+        .map(|member| crate::format::ArchiveEntryOutcome {
+            archive_path: String::from_utf8_lossy(&member.path).into_owned(),
+            stage: crate::format::ArchiveEntryStage::Metadata,
+            disposition: crate::format::ArchiveEntryDisposition::KeptWithoutOptionalMetadata,
+            cause: format!("omitted optional metadata: {}", member.metadata_omissions.join(", ")),
+            format_error: None,
+        })
+        .collect::<Vec<_>>();
+    let operation_outcome = if entry_outcomes.is_empty() { crate::format::OperationOutcome::Complete } else { crate::format::OperationOutcome::Partial };
     Ok(WrittenArchiveSummary {
         volume_count,
         archive_bytes: state.bytes_written.iter().sum(),
@@ -851,5 +868,7 @@ pub(crate) fn emit_writer_plan_suffix<O: ArchiveWriteSink>(
         archive_uuid: plan.archive_uuid,
         session_id: plan.session_id,
         timings: WriterTimings { emit_metadata: emit_metadata_started.elapsed(), ..WriterTimings::default() },
+        entry_outcomes,
+        operation_outcome,
     })
 }

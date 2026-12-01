@@ -3524,6 +3524,24 @@ fn extract_file_does_not_decrypt_unselected_payload_envelope() {
 }
 
 #[test]
+fn indexed_extract_report_keeps_healthy_entries_when_an_envelope_is_corrupt() {
+    let (mut opened, broken_payload_block) = multi_envelope_reader_fixture();
+    corrupt_payload_record(&mut opened.blocks, broken_payload_block);
+    let root = tempfile::tempdir().unwrap();
+
+    let report = opened.extract_indexed_files_report_to(root.path(), SafeExtractionOptions::default(), 2).unwrap();
+
+    assert_eq!(report.operation_outcome, crate::format::OperationOutcome::Partial);
+    assert_eq!(report.restored.iter().map(|(path, _)| path.as_str()).collect::<Vec<_>>(), ["healthy.txt"]);
+    assert_eq!(report.entry_outcomes.len(), 1);
+    assert_eq!(report.entry_outcomes[0].archive_path, "broken.txt");
+    assert_eq!(report.entry_outcomes[0].stage, crate::format::ArchiveEntryStage::DecodeEntry);
+    assert_eq!(report.entry_outcomes[0].format_error, Some(FormatError::AeadFailure));
+    assert!(root.path().join("healthy.txt").exists());
+    assert!(!root.path().join("broken.txt").exists());
+}
+
+#[test]
 fn seekable_extract_does_not_read_unselected_payload_envelope() {
     let healthy = pseudo_random_bytes(64 * 1024);
     let broken = pseudo_random_bytes(64 * 1024);
@@ -7746,17 +7764,29 @@ fn extraction_options_allow_absolute_symlinks_toggle() {
         }
     }
 
+    struct HealthySource;
+
+    impl RegularFileSource for HealthySource {
+        fn archive_path(&self) -> &str {
+            "healthy.txt"
+        }
+        fn file_data_size(&self) -> u64 {
+            7
+        }
+        fn mode(&self) -> u32 {
+            0o644
+        }
+        fn mtime(&self) -> ArchiveTimestamp {
+            ArchiveTimestamp::UNIX_EPOCH
+        }
+        fn open(&self) -> Result<Box<dyn Read + '_>, crate::format::ArchiveWriteError> {
+            Ok(Box::new(std::io::Cursor::new(b"healthy")))
+        }
+    }
+
     let mut sink = MemoryArchiveSink::default();
-    write_archive_sources_to_sink_single_pass(
-        &[AbsSymlinkSource],
-        &master_key(),
-        single_stream_options(),
-        &crate::crypto::KdfParams::Raw,
-        None,
-        None,
-        &mut sink,
-    )
-    .unwrap();
+    let sources: [&dyn RegularFileSource; 2] = [&AbsSymlinkSource, &HealthySource];
+    write_archive_sources_to_sink_single_pass(&sources, &master_key(), single_stream_options(), &crate::crypto::KdfParams::Raw, None, None, &mut sink).unwrap();
     let archive_bytes = sink.volumes.remove(0);
     let opened = open_archive(&archive_bytes, &master_key()).unwrap();
 
@@ -7764,6 +7794,14 @@ fn extraction_options_allow_absolute_symlinks_toggle() {
 
     let options_disallowed = SafeExtractionOptions { allow_absolute_symlinks: false, ..Default::default() };
     assert_eq!(opened.extract_indexed_files_to(tmp.path(), options_disallowed, 1).unwrap_err(), crate::format::FormatError::UnsafeArchivePath);
+
+    let partial_root = tempfile::tempdir().unwrap();
+    let report = opened.extract_indexed_files_report_to(partial_root.path(), options_disallowed, 1).unwrap();
+    assert_eq!(report.operation_outcome, crate::format::OperationOutcome::Partial);
+    assert_eq!(report.restored.iter().map(|(path, _)| path.as_str()).collect::<Vec<_>>(), ["healthy.txt"]);
+    assert_eq!(report.entry_outcomes[0].archive_path, "abs_link");
+    assert_eq!(report.entry_outcomes[0].format_error, Some(crate::format::FormatError::UnsafeArchivePath));
+    assert_eq!(fs::read(partial_root.path().join("healthy.txt")).unwrap(), b"healthy");
 
     let tmp_allowed = tempfile::tempdir().unwrap();
     let options_allowed = SafeExtractionOptions { allow_absolute_symlinks: true, ..Default::default() };

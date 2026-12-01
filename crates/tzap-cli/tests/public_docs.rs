@@ -546,7 +546,7 @@ fn operational_boundaries_document_inputs_left_out_of_an_archive() {
     assert!(boundaries.contains("not valid UTF-8"), "the undecodable-name skip must be documented");
     assert!(boundaries.contains("A skipped directory takes its contents with it."));
     assert!(boundaries.contains("`--dry-run` reports the same thing."));
-    assert!(boundaries.contains("A degraded directory is not a skipped one."));
+    assert!(boundaries.contains("Metadata degradation keeps readable content."));
     // The CLI reference points at the worked examples rather than restating them.
     assert!(reference.contains("#inputs-create-leaves-out-of-an-archive-it-still-writes"));
 

@@ -33,7 +33,10 @@ pub use entry_metadata::{
     canonical_base64_encode, decode_percent_name, encode_percent_name, linux_posix_acl_xattr_to_schily, schily_posix_acl_to_linux_xattr, ArchiveTimestamp,
     RestoreClass, RestorePolicy, SparseExtent,
 };
-pub use format::{AeadAlgo, ArchiveWriteError, CompressionAlgo, ExtractError, FecAlgo, FormatError, KdfAlgo, FORMAT_VERSION, VOLUME_FORMAT_REV};
+pub use format::{
+    AeadAlgo, ArchiveEntryDisposition, ArchiveEntryOutcome, ArchiveEntryStage, ArchiveWriteError, CompressionAlgo, ExtractError, FecAlgo, FormatError, KdfAlgo,
+    OperationOutcome, SourceFailureStage, FORMAT_VERSION, VOLUME_FORMAT_REV,
+};
 pub use non_seekable_reader::{
     extract_non_seekable_stream_to_dir, extract_non_seekable_stream_to_dir_with_bootstrap_sidecar,
     extract_non_seekable_stream_to_dir_with_recipient_wrap_resolver, extract_non_seekable_stream_to_dir_with_recipient_wrap_resolver_and_bootstrap_sidecar,
@@ -53,9 +56,9 @@ pub use reader::{
     open_seekable_archive_with_bootstrap_sidecar_options, open_seekable_archive_with_recipient_wrap_resolver_options, public_no_key_inspect_footer,
     public_no_key_verify_archive_with, public_no_key_verify_readers_with, public_no_key_verify_readers_with_options, public_no_key_verify_volumes_with,
     public_no_key_verify_volumes_with_options, sequential_extract_tar_stream, validate_volume_set_member_metadata, ArchiveContentVerification, ArchiveEntry,
-    ArchiveExtractProgressSink, ArchiveIndexEntry, ArchiveReadAt, ArchiveRepairPatch, OpenedArchive, PublicNoKeyDiagnostic, PublicNoKeyFooterInspection,
-    PublicNoKeyFooterStatus, PublicNoKeyVerification, ReaderOptions, RecipientWrapArchiveIdentity, RecipientWrapCandidateMasterKey, RecipientWrapRecordContext,
-    RootAuthDiagnostic, RootAuthVerification,
+    ArchiveExtractProgressSink, ArchiveIndexEntry, ArchiveReadAt, ArchiveRepairPatch, ExtractedFilesReport, OpenedArchive, PublicNoKeyDiagnostic,
+    PublicNoKeyFooterInspection, PublicNoKeyFooterStatus, PublicNoKeyVerification, ReaderOptions, RecipientWrapArchiveIdentity,
+    RecipientWrapCandidateMasterKey, RecipientWrapRecordContext, RootAuthDiagnostic, RootAuthVerification,
 };
 pub use streaming_writer::{
     write_sized_raw_member_archive_to_sink_with_kdf_and_root_auth, write_tar_stream_archive, write_tar_stream_archive_to_sink,

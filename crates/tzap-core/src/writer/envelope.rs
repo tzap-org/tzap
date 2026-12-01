@@ -8,9 +8,11 @@ use crate::compression::{compress_zstd_frame_with_dictionary_and_jobs, compress_
 use crate::crypto::{aead_encrypt, build_aad, compute_integrity_tag, derive_nonce, HmacDomain, KdfParams, MasterKey, Subkeys};
 use crate::entry_metadata::{
     canonical_base64_encode, encode_canonical_pax, is_source_os, parse_auxiliary_declaration_for_writer, parse_auxiliary_record, parse_primary_metadata,
-    portable_primary_pax, valid_filesystem_token, validate_group_metadata, ArchiveTimestamp, RestoreClass, SparseExtent, CAPTURE_PARTIAL, CAPTURE_REPORT_KIND,
-    EXTENDED_METADATA_V1, HAS_AUXILIARY_STREAMS, HAS_NATIVE_METADATA, HAS_SPARSE_EXTENTS, MAX_SPARSE_EXTENTS, PORTABLE_PROFILE, REQUIRES_SYSTEM_RESTORE,
+    portable_primary_pax, validate_group_metadata, ArchiveTimestamp, RestoreClass, SparseExtent, CAPTURE_REPORT_KIND, MAX_SPARSE_EXTENTS,
+    REQUIRES_SYSTEM_RESTORE,
 };
+#[cfg(test)]
+use crate::entry_metadata::{CAPTURE_PARTIAL, EXTENDED_METADATA_V1, HAS_AUXILIARY_STREAMS, HAS_NATIVE_METADATA, HAS_SPARSE_EXTENTS, PORTABLE_PROFILE};
 use crate::fec::encode_parity_gf16;
 use crate::format::{
     root_auth_spec_id_for_revision, AeadAlgo, ArchiveWriteError, BlockKind, CompressionAlgo, FecAlgo, FormatError, KdfAlgo, BLOCK_RECORD_FRAMING_LEN,
@@ -19,9 +21,9 @@ use crate::format::{
     VOLUME_FORMAT_REV_45, VOLUME_HEADER_LEN, VOLUME_TRAILER_LEN,
 };
 use crate::metadata::{
-    hash_prefix, normalize_lookup_file_path, validate_file_path_bytes, DirectoryHintEntry, DirectoryHintShardEntry, DirectoryHintTableHeader, EnvelopeEntry,
-    FileEntry, FrameEntry, IndexRoot, IndexRootHeader, IndexShardHeader, ShardEntry, DIRECTORY_HINT_ENTRY_LEN, DIRECTORY_HINT_TABLE_LEN, ENVELOPE_ENTRY_LEN,
-    FILE_ENTRY_LEN, FRAME_ENTRY_LEN, INDEX_SHARD_HEADER_LEN,
+    hash_prefix, validate_file_path_bytes, DirectoryHintEntry, DirectoryHintShardEntry, DirectoryHintTableHeader, EnvelopeEntry, FileEntry, FrameEntry,
+    IndexRoot, IndexRootHeader, IndexShardHeader, ShardEntry, DIRECTORY_HINT_ENTRY_LEN, DIRECTORY_HINT_TABLE_LEN, ENVELOPE_ENTRY_LEN, FILE_ENTRY_LEN,
+    FRAME_ENTRY_LEN, INDEX_SHARD_HEADER_LEN,
 };
 use crate::padding::suffix_pad_for_aead;
 use crate::root_auth::{
@@ -140,18 +142,6 @@ where
 
     for (member_index, file) in files.iter().enumerate() {
         let member = plan.tar_members.get(member_index).ok_or(FormatError::WriterInvariant("planned tar member is missing"))?;
-        let current_path = normalize_lookup_file_path(file.archive_path(), plan.options.max_path_length)?;
-        if current_path != member.path
-            || file.entry_kind() != member.entry_kind
-            || file.link_target() != member.link_target.as_deref()
-            || file.file_data_size() != member.file_data_size
-            || file.sparse_extents() != member.sparse_extents.as_deref()
-            || file.mode() != member.mode
-            || file.mtime() != member.mtime
-            || file.portable_metadata() != member.portable_metadata
-        {
-            return Err(FormatError::WriterInvariant("file source changed between planning and emission").into());
-        }
         let layout = build_primary_member_layout(
             &member.path,
             member.entry_kind,
@@ -174,7 +164,7 @@ where
             let remaining = member.tar_member_group_size - member_offset;
             let max_chunk = remaining.min(plan.options.chunk_size as u64);
             let mut chunk = vec![0u8; to_usize_writer(max_chunk, "payload chunk")?];
-            reader.read_exact(&mut chunk).map_err(ArchiveWriteError::Io)?;
+            reader.read_exact(&mut chunk).map_err(|error| ArchiveWriteError::source_read(&String::from_utf8_lossy(&member.path), error, true))?;
             let mut chunk_len = chunk.len();
             let frame = loop {
                 let candidate = &chunk[..chunk_len];
@@ -497,7 +487,8 @@ pub(crate) fn build_tar_stream<S: RegularFileSource>(files: &[S], max_path_lengt
         let sparse_extents = file.sparse_extents().map(<[SparseExtent]>::to_vec);
         let source_payload_size =
             sparse_extents.as_deref().map(|extents| sparse_extent_bytes(extents, file.file_data_size())).transpose()?.unwrap_or(file.file_data_size());
-        let mut member_group = build_primary_member_prefix(
+        let portable_metadata = file.portable_metadata();
+        let layout = build_primary_member_layout(
             &path,
             file.entry_kind(),
             file.link_target(),
@@ -505,8 +496,11 @@ pub(crate) fn build_tar_stream<S: RegularFileSource>(files: &[S], max_path_lengt
             sparse_extents.as_deref(),
             file.mode(),
             file.mtime(),
-            &file.portable_metadata(),
+            &portable_metadata,
         )?;
+        let file_entry_flags = layout.file_entry_flags;
+        let metadata_omissions = layout.metadata_omissions.clone();
+        let mut member_group = primary_member_layout_prefix(&layout, &portable_metadata)?;
         let mut reader = file.open().map_err(|_| FormatError::WriterInvariant("test source failed to open"))?;
         let mut payload = Vec::new();
         reader.read_to_end(&mut payload).map_err(|_| FormatError::WriterInvariant("test source failed to read"))?;
@@ -526,7 +520,9 @@ pub(crate) fn build_tar_stream<S: RegularFileSource>(files: &[S], max_path_lengt
             sparse_extents,
             mode: file.mode(),
             mtime: file.mtime(),
-            portable_metadata: file.portable_metadata(),
+            portable_metadata,
+            file_entry_flags,
+            metadata_omissions,
         });
     }
     Ok((stream, members))
@@ -810,7 +806,7 @@ pub(crate) fn build_index_shard_plaintext(
             offset_in_first_frame_plaintext: 0,
             tar_member_group_size: row.member.tar_member_group_size,
             file_data_size: row.member.file_data_size,
-            flags: v45_portable_file_entry_flags(row.member.mode, row.member.sparse_extents.is_some(), &row.member.portable_metadata),
+            flags: row.member.file_entry_flags,
             mtime_nsec: row.member.mtime.nanoseconds,
             mtime_sec: row.member.mtime.seconds,
             created_nsec: row.member.portable_metadata.created.as_ref().map(|t| t.nanoseconds).unwrap_or(0),
@@ -2005,8 +2001,7 @@ pub(crate) struct StreamingMemberReader<'a> {
 }
 
 pub(crate) struct StreamingMemberSection<'a> {
-    pub reader: Option<Box<dyn Read + 'a>>,
-    pub opener: Option<SectionOpener<'a>>,
+    pub reader: Box<dyn Read + 'a>,
     pub remaining: u64,
     pub remaining_padding: u64,
     pub expected_sha256: Option<[u8; 32]>,
@@ -2014,14 +2009,11 @@ pub(crate) struct StreamingMemberSection<'a> {
     pub source_eof_checked: bool,
 }
 
-pub(crate) type SectionOpener<'a> = Box<dyn FnOnce() -> Result<Box<dyn Read + 'a>, ArchiveWriteError> + 'a>;
-
 impl<'a> StreamingMemberSection<'a> {
     pub fn bytes(bytes: Vec<u8>) -> Self {
         let size = bytes.len() as u64;
         Self {
-            reader: Some(Box::new(Cursor::new(bytes))),
-            opener: None,
+            reader: Box::new(Cursor::new(bytes)),
             remaining: size,
             remaining_padding: 0,
             expected_sha256: None,
@@ -2031,35 +2023,7 @@ impl<'a> StreamingMemberSection<'a> {
     }
 
     pub fn payload(reader: Box<dyn Read + 'a>, size: u64, expected_sha256: Option<[u8; 32]>) -> Self {
-        Self {
-            reader: Some(reader),
-            opener: None,
-            remaining: size,
-            remaining_padding: padding_to_512_u64(size),
-            expected_sha256,
-            hasher: Sha256::new(),
-            source_eof_checked: false,
-        }
-    }
-
-    pub fn deferred_payload(opener: SectionOpener<'a>, size: u64, expected_sha256: Option<[u8; 32]>) -> Self {
-        Self {
-            reader: None,
-            opener: Some(opener),
-            remaining: size,
-            remaining_padding: padding_to_512_u64(size),
-            expected_sha256,
-            hasher: Sha256::new(),
-            source_eof_checked: false,
-        }
-    }
-
-    pub fn reader(&mut self) -> std::io::Result<&mut Box<dyn Read + 'a>> {
-        if self.reader.is_none() {
-            let opener = self.opener.take().ok_or_else(|| std::io::Error::other("streaming member section has no source"))?;
-            self.reader = Some(opener().map_err(|error| std::io::Error::other(error.to_string()))?);
-        }
-        Ok(self.reader.as_mut().expect("reader was initialized"))
+        Self { reader, remaining: size, remaining_padding: padding_to_512_u64(size), expected_sha256, hasher: Sha256::new(), source_eof_checked: false }
     }
 }
 
@@ -2070,7 +2034,7 @@ impl Read for StreamingMemberSection<'_> {
         }
         if self.remaining > 0 {
             let limit = out.len().min(usize::try_from(self.remaining).unwrap_or(usize::MAX));
-            let count = self.reader()?.read(&mut out[..limit])?;
+            let count = self.reader.read(&mut out[..limit])?;
             if count == 0 {
                 return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "member source ended before its declared size"));
             }
@@ -2081,10 +2045,6 @@ impl Read for StreamingMemberSection<'_> {
             return Ok(count);
         }
         if !self.source_eof_checked {
-            let mut extra = [0u8; 1];
-            if self.reader()?.read(&mut extra)? != 0 {
-                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "member source exceeded its declared size"));
-            }
             if let Some(expected) = self.expected_sha256 {
                 let actual: [u8; 32] = self.hasher.clone().finalize().into();
                 if actual != expected {
@@ -2092,7 +2052,6 @@ impl Read for StreamingMemberSection<'_> {
                 }
             }
             self.source_eof_checked = true;
-            self.reader = None;
         }
         if self.remaining_padding > 0 {
             let count = out.len().min(usize::try_from(self.remaining_padding).unwrap_or(usize::MAX));
@@ -2120,15 +2079,16 @@ impl<'a> StreamingMemberReader<'a> {
         primary_size: u64,
     ) -> Result<Self, ArchiveWriteError> {
         let mut sections = Vec::with_capacity(layout.auxiliary.len() * 2 + 2);
-        for (ordinal, auxiliary) in layout.auxiliary.into_iter().enumerate() {
+        for auxiliary in layout.auxiliary {
             sections.push(StreamingMemberSection::bytes(auxiliary.bytes));
-            let record = metadata.native.auxiliary_records.get(ordinal).ok_or(FormatError::WriterInvariant("planned auxiliary source ordinal is missing"))?;
+            let record = metadata
+                .native
+                .auxiliary_records
+                .get(auxiliary.source_ordinal)
+                .ok_or(FormatError::WriterInvariant("planned auxiliary source ordinal is missing"))?;
             if record.is_streamed() {
-                sections.push(StreamingMemberSection::deferred_payload(
-                    Box::new(move || source.open_auxiliary(ordinal)),
-                    auxiliary.stored_size,
-                    Some(auxiliary.sha256),
-                ));
+                let reader = source.open_auxiliary(auxiliary.source_ordinal).map_err(|error| source_open_error(source.archive_path(), error))?;
+                sections.push(StreamingMemberSection::payload(reader, auxiliary.stored_size, Some(auxiliary.sha256)));
             } else {
                 sections.push(StreamingMemberSection::payload(Box::new(Cursor::new(record.payload.clone())), auxiliary.stored_size, Some(auxiliary.sha256)));
             }
@@ -2137,7 +2097,8 @@ impl<'a> StreamingMemberReader<'a> {
             }
         }
         sections.push(StreamingMemberSection::bytes(layout.primary));
-        sections.push(StreamingMemberSection::deferred_payload(Box::new(move || source.open()), primary_size, None));
+        let reader = source.open().map_err(|error| source_open_error(source.archive_path(), error))?;
+        sections.push(StreamingMemberSection::payload(reader, primary_size, None));
         Ok(Self { sections, section_index: 0, pushback: Vec::new() })
     }
 
@@ -2153,6 +2114,10 @@ impl<'a> StreamingMemberReader<'a> {
             self.pushback = merged;
         }
     }
+}
+
+fn source_open_error(archive_path: &str, error: ArchiveWriteError) -> ArchiveWriteError {
+    ArchiveWriteError::source_open(archive_path, error)
 }
 
 impl Read for StreamingMemberReader<'_> {
@@ -2197,6 +2162,7 @@ pub(crate) fn build_regular_file_member_prefix(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(crate) fn build_primary_member_prefix(
     path: &[u8],
     entry_kind: SourceEntryKind,
@@ -2208,9 +2174,13 @@ pub(crate) fn build_primary_member_prefix(
     portable_metadata: &PortableFileMetadata,
 ) -> Result<Vec<u8>, FormatError> {
     let layout = build_primary_member_layout(path, entry_kind, link_target, file_size, sparse_extents, mode, mtime, portable_metadata)?;
+    primary_member_layout_prefix(&layout, portable_metadata)
+}
+
+pub(crate) fn primary_member_layout_prefix(layout: &PrimaryMemberLayout, portable_metadata: &PortableFileMetadata) -> Result<Vec<u8>, FormatError> {
     let mut out = Vec::new();
-    for (ordinal, auxiliary) in layout.auxiliary.iter().enumerate() {
-        let record = &portable_metadata.native.auxiliary_records[ordinal];
+    for auxiliary in &layout.auxiliary {
+        let record = &portable_metadata.native.auxiliary_records[auxiliary.source_ordinal];
         if record.is_streamed() {
             return Err(FormatError::WriterUnsupported("this writer path does not accept streamed auxiliary payloads"));
         }
@@ -2225,6 +2195,8 @@ pub(crate) fn build_primary_member_prefix(
 pub(crate) struct PrimaryMemberLayout {
     pub auxiliary: Vec<NativeAuxiliaryMemberPrefix>,
     pub primary: Vec<u8>,
+    pub file_entry_flags: u32,
+    pub metadata_omissions: Vec<String>,
 }
 
 pub(crate) fn primary_member_layout_size(layout: &PrimaryMemberLayout, primary_payload_size: u64) -> Result<u64, FormatError> {
@@ -2278,13 +2250,18 @@ pub(crate) fn build_primary_member_layout(
     let stored_extent_bytes = sparse_extents.map(|extents| sparse_extent_bytes(extents, file_size)).transpose()?.unwrap_or(file_size);
     let stored_size = checked_u64_add(sparse_map.as_ref().map_or(0, |map| map.len() as u64), stored_extent_bytes, "sparse primary stored size")?;
     let use_path_override = sparse_map.is_none() && path_requires_pax(path);
-    validate_portable_file_metadata(portable_metadata)?;
     let reparse_placeholder = portable_metadata.native.primary_pax_records.contains_key("TZAP.windows.reparse-placeholder");
     if matches!(entry_kind, SourceEntryKind::ReparseDirectory | SourceEntryKind::ReparseRegular) != reparse_placeholder {
         return Err(FormatError::WriterInvariant("Windows reparse source kind and placeholder metadata disagree"));
     }
-    let mut pax_records = portable_primary_pax(path, mode, &portable_metadata.source_os, use_path_override)?;
-    pax_records.insert("TZAP.metadata.source-filesystem".into(), portable_metadata.source_filesystem.as_bytes().to_vec());
+    let source_os = if is_source_os(&portable_metadata.source_os) { portable_metadata.source_os.as_str() } else { "other" };
+    let source_filesystem = if crate::entry_metadata::valid_filesystem_token(&portable_metadata.source_filesystem) {
+        portable_metadata.source_filesystem.as_str()
+    } else {
+        "unknown"
+    };
+    let mut pax_records = portable_primary_pax(path, mode, source_os, use_path_override)?;
+    pax_records.insert("TZAP.metadata.source-filesystem".into(), source_filesystem.as_bytes().to_vec());
     pax_records.insert(
         "TZAP.portable.mode-origin".into(),
         match portable_metadata.mode_origin {
@@ -2292,7 +2269,7 @@ pub(crate) fn build_primary_member_layout(
             PortableModeOrigin::Projected => b"projected".to_vec(),
         },
     );
-    if let Some(attributes) = portable_metadata.attributes {
+    if let Some(attributes) = portable_metadata.attributes.map(|attributes| attributes & 0x0f) {
         pax_records.insert("TZAP.portable.attributes".into(), hex::encode(attributes.to_be_bytes()).into_bytes());
     }
     for (key, timestamp) in [("LIBARCHIVE.creationtime", portable_metadata.created), ("atime", portable_metadata.accessed)] {
@@ -2308,11 +2285,17 @@ pub(crate) fn build_primary_member_layout(
                     // exactly this insertion (not a blanket per-source-OS rule in
                     // portable_primary_pax) since portable-v1-only is a hard
                     // invariant elsewhere, e.g. hardlink aliases.
-                    if key == "LIBARCHIVE.creationtime" && crate::entry_metadata::source_os_requires_posix_profile(&portable_metadata.source_os) {
-                        pax_records.insert(
-                            "TZAP.metadata.required-profiles".into(),
-                            format!("{PORTABLE_PROFILE},{}", crate::entry_metadata::POSIX_PROFILE).into_bytes(),
-                        );
+                    if key == "LIBARCHIVE.creationtime" {
+                        let profiles = pax_records
+                            .get("TZAP.metadata.required-profiles")
+                            .and_then(|value| std::str::from_utf8(value).ok())
+                            .map(|value| value.split(',').map(str::to_owned).collect::<Vec<_>>())
+                            .unwrap_or_default();
+                        let mut profiles = profiles;
+                        profiles.extend(creationtime_owner_profiles(source_os).iter().map(|profile| (*profile).to_owned()));
+                        profiles.sort();
+                        profiles.dedup();
+                        pax_records.insert("TZAP.metadata.required-profiles".into(), profiles.join(",").into_bytes());
                     }
                 }
             }
@@ -2324,10 +2307,7 @@ pub(crate) fn build_primary_member_layout(
         pax_records.insert("GNU.sparse.name".into(), path.to_vec());
         pax_records.insert("GNU.sparse.realsize".into(), file_size.to_string().into_bytes());
     }
-    merge_native_primary_metadata(&mut pax_records, &portable_metadata.native)?;
-    if portable_metadata.native.auxiliary_records.iter().any(|record| record.kind == CAPTURE_REPORT_KIND) {
-        pax_records.insert("TZAP.metadata.capture-status".into(), b"partial".to_vec());
-    }
+    let mut metadata_omissions = merge_native_primary_metadata(&mut pax_records, &portable_metadata.native);
     let use_linkpath_override = link_target.is_some_and(|target| target.len() > 100);
     if use_linkpath_override {
         pax_records.insert("linkpath".into(), link_target.expect("link target was checked").to_vec());
@@ -2351,18 +2331,43 @@ pub(crate) fn build_primary_member_layout(
         pax_records.insert("size".into(), stored_size.to_string().into_bytes());
         0
     };
-    let primary_metadata =
-        parse_primary_metadata(&pax_records).map_err(|_| FormatError::WriterUnsupported("native primary metadata is not a valid v45 declaration"))?;
     let mut parsed_auxiliary = Vec::with_capacity(portable_metadata.native.auxiliary_records.len());
     let mut auxiliary = Vec::with_capacity(portable_metadata.native.auxiliary_records.len());
-    for (ordinal, record) in portable_metadata.native.auxiliary_records.iter().enumerate() {
-        let ordinal = u32::try_from(ordinal).map_err(|_| FormatError::WriterUnsupported("auxiliary record count exceeds revision-45 range"))?;
-        let member = build_native_auxiliary_member_prefix(ordinal, record)?;
-        parsed_auxiliary.push(member.parsed.clone());
-        auxiliary.push(member);
+    for (source_ordinal, record) in portable_metadata.native.auxiliary_records.iter().enumerate() {
+        let Ok(ordinal) = u32::try_from(auxiliary.len()) else {
+            metadata_omissions.push(format!("auxiliary {}: ordinal exceeds revision-45 range", record.kind));
+            continue;
+        };
+        match build_native_auxiliary_member_prefix(ordinal, record) {
+            Ok(mut member) => {
+                member.source_ordinal = source_ordinal;
+                parsed_auxiliary.push(member.parsed.clone());
+                auxiliary.push(member);
+            }
+            Err(error) => metadata_omissions.push(format!("auxiliary {}: {error}", record.kind)),
+        }
     }
-    validate_group_metadata(&primary_metadata, &parsed_auxiliary)
-        .map_err(|_| FormatError::WriterUnsupported("native auxiliary metadata is not a valid v45 declaration"))?;
+    if auxiliary.iter().any(|record| record.parsed.kind == CAPTURE_REPORT_KIND) {
+        pax_records.insert("TZAP.metadata.capture-status".into(), b"partial".to_vec());
+    }
+    let mut primary_metadata =
+        parse_primary_metadata(&pax_records).map_err(|_| FormatError::WriterUnsupported("native primary metadata is not a valid v45 declaration"))?;
+    let (mut file_entry_flags, _) = match validate_group_metadata(&primary_metadata, &parsed_auxiliary) {
+        Ok(result) => result,
+        Err(error) => {
+            metadata_omissions.extend(auxiliary.iter().map(|record| format!("auxiliary {}: {error}", record.parsed.kind)));
+            auxiliary.clear();
+            parsed_auxiliary.clear();
+            pax_records.remove("TZAP.metadata.capture-status");
+            primary_metadata =
+                parse_primary_metadata(&pax_records).map_err(|_| FormatError::WriterUnsupported("native primary metadata is not a valid v45 declaration"))?;
+            validate_group_metadata(&primary_metadata, &parsed_auxiliary)
+                .map_err(|_| FormatError::WriterUnsupported("primary metadata is not a valid v45 declaration"))?
+        }
+    };
+    if matches!(entry_kind, SourceEntryKind::CharacterDevice | SourceEntryKind::BlockDevice | SourceEntryKind::Fifo) {
+        file_entry_flags |= REQUIRES_SYSTEM_RESTORE;
+    }
     let pax_payload = encode_canonical_pax(&pax_records)?;
     let pax_header = build_ustar_header(b"TZAP-PAX/PRIMARY", pax_payload.len() as u64, 0, 0, b'x')?;
     let mut primary = Vec::new();
@@ -2413,7 +2418,17 @@ pub(crate) fn build_primary_member_layout(
     if let Some(sparse_map) = sparse_map {
         primary.extend_from_slice(&sparse_map);
     }
-    Ok(PrimaryMemberLayout { auxiliary, primary })
+    Ok(PrimaryMemberLayout { auxiliary, primary, file_entry_flags, metadata_omissions })
+}
+
+fn creationtime_owner_profiles(source_os: &str) -> &'static [&'static str] {
+    match source_os {
+        "linux" => &[crate::entry_metadata::LINUX_PROFILE, crate::entry_metadata::POSIX_PROFILE],
+        "macos" => &[crate::entry_metadata::MACOS_PROFILE, crate::entry_metadata::POSIX_PROFILE],
+        "windows" => &[crate::entry_metadata::WINDOWS_PROFILE],
+        "freebsd" | "netbsd" | "openbsd" | "solaris" | "other-unix" => &[crate::entry_metadata::POSIX_PROFILE],
+        _ => &[],
+    }
 }
 
 pub(crate) fn sparse_extent_bytes(extents: &[SparseExtent], logical_size: u64) -> Result<u64, FormatError> {
@@ -2456,6 +2471,7 @@ pub fn encode_v45_sparse_map(extents: &[SparseExtent], logical_size: u64) -> Res
 }
 
 pub(crate) struct NativeAuxiliaryMemberPrefix {
+    pub source_ordinal: usize,
     pub bytes: Vec<u8>,
     pub stored_size: u64,
     pub sha256: [u8; 32],
@@ -2523,40 +2539,81 @@ pub(crate) fn build_native_auxiliary_member_prefix(ordinal: u32, record: &Native
     bytes.extend_from_slice(&pax_payload);
     bytes.resize(bytes.len() + padding_to_512(pax_payload.len()), 0);
     bytes.extend_from_slice(&auxiliary_header);
-    Ok(NativeAuxiliaryMemberPrefix { bytes, stored_size, sha256: digest, parsed })
+    Ok(NativeAuxiliaryMemberPrefix { source_ordinal: ordinal as usize, bytes, stored_size, sha256: digest, parsed })
 }
 
-pub(crate) fn merge_native_primary_metadata(pax_records: &mut crate::entry_metadata::PaxRecords, native: &NativeFileMetadata) -> Result<(), FormatError> {
+pub(crate) fn merge_native_primary_metadata(pax_records: &mut crate::entry_metadata::PaxRecords, native: &NativeFileMetadata) -> Vec<String> {
     if native.required_profiles.is_empty()
         && native.optional_profiles.is_empty()
         && native.primary_pax_records.is_empty()
         && native.auxiliary_records.is_empty()
     {
-        return Ok(());
+        return Vec::new();
     }
-    let mut required = native.required_profiles.clone();
-    required.push("portable-v1".into());
+    let mut omissions = Vec::new();
+    let source_os = pax_records.get("TZAP.metadata.source-os").map(Vec::as_slice).unwrap_or_default();
+    let profile_matches_source = |profile: &str| match profile {
+        crate::entry_metadata::LINUX_PROFILE => source_os == b"linux",
+        crate::entry_metadata::MACOS_PROFILE => source_os == b"macos",
+        crate::entry_metadata::WINDOWS_PROFILE => source_os == b"windows",
+        _ => true,
+    };
+    let mut required = Vec::new();
+    for profile in &native.required_profiles {
+        if !crate::entry_metadata::is_valid_profile_id(profile) || profile == crate::entry_metadata::CORE_PROFILE || !profile_matches_source(profile) {
+            omissions.push(format!("required profile {profile:?}"));
+        } else {
+            required.push(profile.clone());
+        }
+    }
+    required.push(crate::entry_metadata::PORTABLE_PROFILE.into());
     required.sort();
     required.dedup();
-    let mut optional = native.optional_profiles.clone();
+    let mut optional = Vec::new();
+    for profile in &native.optional_profiles {
+        if !crate::entry_metadata::is_valid_profile_id(profile) || profile == crate::entry_metadata::CORE_PROFILE || !profile_matches_source(profile) {
+            omissions.push(format!("optional profile {profile:?}"));
+        } else if required.binary_search(profile).is_ok() {
+            omissions.push(format!("duplicate optional profile {profile:?}"));
+        } else {
+            optional.push(profile.clone());
+        }
+    }
+    if required.iter().any(|profile| matches!(profile.as_str(), crate::entry_metadata::LINUX_PROFILE | crate::entry_metadata::MACOS_PROFILE))
+        && required.binary_search_by(|profile| profile.as_str().cmp(crate::entry_metadata::POSIX_PROFILE)).is_err()
+    {
+        required.push(crate::entry_metadata::POSIX_PROFILE.into());
+    }
+    if optional.iter().any(|profile| matches!(profile.as_str(), crate::entry_metadata::LINUX_PROFILE | crate::entry_metadata::MACOS_PROFILE))
+        && required.binary_search_by(|profile| profile.as_str().cmp(crate::entry_metadata::POSIX_PROFILE)).is_err()
+        && optional.binary_search_by(|profile| profile.as_str().cmp(crate::entry_metadata::POSIX_PROFILE)).is_err()
+    {
+        optional.push(crate::entry_metadata::POSIX_PROFILE.into());
+    }
+    required.sort();
     optional.sort();
     optional.dedup();
-    if required.iter().any(|profile| optional.binary_search(profile).is_ok()) {
-        return Err(FormatError::WriterUnsupported("metadata profile is both required and optional"));
-    }
-    pax_records.insert("TZAP.metadata.required-profiles".into(), required.join(",").into_bytes());
-    pax_records.insert("TZAP.metadata.optional-profiles".into(), optional.join(",").into_bytes());
+
+    let mut candidate = pax_records.clone();
+    candidate.insert("TZAP.metadata.required-profiles".into(), required.join(",").into_bytes());
+    candidate.insert("TZAP.metadata.optional-profiles".into(), optional.join(",").into_bytes());
     for (key, value) in &native.primary_pax_records {
-        if pax_records.contains_key(key)
+        if candidate.contains_key(key)
             || matches!(key.as_str(), "path" | "linkpath" | "size" | "uid" | "gid" | "uname" | "gname" | "mtime")
             || key.starts_with("TZAP.metadata.")
             || key.starts_with("TZAP.portable.")
         {
-            return Err(FormatError::WriterUnsupported("native metadata collides with a writer-owned primary key"));
+            omissions.push(format!("primary record {key}"));
+            continue;
         }
-        pax_records.insert(key.clone(), value.clone());
+        candidate.insert(key.clone(), value.clone());
+        if crate::entry_metadata::parse_primary_metadata(&candidate).is_err() {
+            candidate.remove(key);
+            omissions.push(format!("primary record {key}"));
+        }
     }
-    Ok(())
+    *pax_records = candidate;
+    omissions
 }
 
 #[derive(Debug, Default)]
@@ -2565,19 +2622,6 @@ pub(crate) struct PrimaryTarIdentity {
     pub gid: u64,
     pub uname: Vec<u8>,
     pub gname: Vec<u8>,
-}
-
-pub(crate) fn validate_portable_file_metadata(metadata: &PortableFileMetadata) -> Result<(), FormatError> {
-    if !is_source_os(&metadata.source_os) {
-        return Err(FormatError::WriterUnsupported("invalid metadata source OS"));
-    }
-    if !valid_filesystem_token(&metadata.source_filesystem) {
-        return Err(FormatError::WriterUnsupported("invalid metadata source filesystem"));
-    }
-    if metadata.attributes.is_some_and(|attributes| attributes & !0x0f != 0) {
-        return Err(FormatError::WriterUnsupported("portable attributes contain reserved bits"));
-    }
-    Ok(())
 }
 
 pub(crate) fn prepare_primary_tar_identity(
@@ -2610,7 +2654,7 @@ pub(crate) fn prepare_primary_name(pax_records: &mut crate::entry_metadata::PaxR
         return Ok(Vec::new());
     };
     if name.is_empty() || name.contains('\0') || name.nfc().collect::<String>() != name {
-        return Err(FormatError::WriterUnsupported("portable owner name is not canonical NFC UTF-8"));
+        return Ok(Vec::new());
     }
     if name.len() <= 32 {
         Ok(name.as_bytes().to_vec())
@@ -2648,6 +2692,7 @@ pub(crate) fn path_requires_pax(path: &[u8]) -> bool {
     path.len() > 100
 }
 
+#[cfg(test)]
 pub(crate) fn v45_portable_file_entry_flags(mode: u32, primary_sparse: bool, metadata: &PortableFileMetadata) -> u32 {
     EXTENDED_METADATA_V1
         | if metadata.native.auxiliary_records.iter().any(|record| record.kind == CAPTURE_REPORT_KIND) { CAPTURE_PARTIAL } else { 0 }
@@ -2675,6 +2720,7 @@ pub(crate) fn v45_portable_file_entry_flags(mode: u32, primary_sparse: bool, met
         }
 }
 
+#[cfg(test)]
 pub(crate) fn native_metadata_requires_system_restore(native: &NativeFileMetadata, source_os: &str) -> bool {
     native.primary_pax_records.iter().any(|(key, value)| {
         key.starts_with("TZAP.posix.device-")

@@ -12,7 +12,8 @@ use crate::compression::compress_zstd_frame_with_jobs;
 use crate::crypto::{KdfParams, MasterKey, Subkeys};
 use crate::entry_metadata::{ArchiveTimestamp, RestoreClass, SparseExtent};
 use crate::format::{
-    AeadAlgo, ArchiveWriteError, BlockKind, FormatError, FORMAT_VERSION, READER_MAX_INDEX_ROOT_FEC_CLASS_SHARDS, VOLUME_FORMAT_REV_45, VOLUME_HEADER_LEN,
+    AeadAlgo, ArchiveEntryDisposition, ArchiveEntryOutcome, ArchiveEntryStage, ArchiveWriteError, BlockKind, FormatError, OperationOutcome, SourceFailureStage,
+    FORMAT_VERSION, READER_MAX_INDEX_ROOT_FEC_CLASS_SHARDS, VOLUME_FORMAT_REV_45, VOLUME_HEADER_LEN,
 };
 use crate::metadata::{normalize_lookup_file_path, DirectoryHintShardEntry, ShardEntry};
 use crate::wire::{compute_key_wrap_table_digest, BlockRecord, KeyWrapTableV1, RecipientRecordV1, VolumeHeader};
@@ -517,6 +518,48 @@ impl RegularFileSource for RegularFile<'_> {
     }
 }
 
+impl<S: RegularFileSource + ?Sized> RegularFileSource for &S {
+    fn archive_path(&self) -> &str {
+        (**self).archive_path()
+    }
+
+    fn entry_kind(&self) -> SourceEntryKind {
+        (**self).entry_kind()
+    }
+
+    fn link_target(&self) -> Option<&[u8]> {
+        (**self).link_target()
+    }
+
+    fn file_data_size(&self) -> u64 {
+        (**self).file_data_size()
+    }
+
+    fn sparse_extents(&self) -> Option<&[SparseExtent]> {
+        (**self).sparse_extents()
+    }
+
+    fn mode(&self) -> u32 {
+        (**self).mode()
+    }
+
+    fn mtime(&self) -> ArchiveTimestamp {
+        (**self).mtime()
+    }
+
+    fn portable_metadata(&self) -> PortableFileMetadata {
+        (**self).portable_metadata()
+    }
+
+    fn open(&self) -> Result<Box<dyn Read + '_>, ArchiveWriteError> {
+        (**self).open()
+    }
+
+    fn open_auxiliary(&self, ordinal: usize) -> Result<Box<dyn Read + '_>, ArchiveWriteError> {
+        (**self).open_auxiliary(ordinal)
+    }
+}
+
 /// One observable phase of archive creation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ArchiveWritePhase {
@@ -550,17 +593,23 @@ pub(crate) struct SourceProgressState<'a> {
     sink: &'a mut dyn ArchiveWriteProgressSink,
     active_phase: Option<ArchiveWritePhase>,
     phase_reported_by_path: BTreeMap<String, u64>,
+    pending: Vec<PendingSourceProgress>,
+}
+
+enum PendingSourceProgress {
+    Phase(ArchiveWritePhase),
+    Bytes(ArchiveWritePhase, String, u64),
 }
 
 impl<'a> SourceProgressState<'a> {
     pub fn new(sink: &'a mut dyn ArchiveWriteProgressSink) -> Self {
-        Self { sink, active_phase: None, phase_reported_by_path: BTreeMap::new() }
+        Self { sink, active_phase: None, phase_reported_by_path: BTreeMap::new(), pending: Vec::new() }
     }
 
     pub fn start_phase(&mut self, phase: ArchiveWritePhase) {
         self.active_phase = Some(phase);
         self.phase_reported_by_path.clear();
-        self.sink.phase_started(phase);
+        self.pending.push(PendingSourceProgress::Phase(phase));
     }
 
     pub fn record(&mut self, archive_path: &str, bytes: u64, file_data_size: u64) {
@@ -573,7 +622,29 @@ impl<'a> SourceProgressState<'a> {
             let delta = capped_next.saturating_sub(*phase_reported);
             if delta > 0 {
                 *phase_reported = capped_next;
-                self.sink.source_bytes_read(phase, archive_path, delta);
+                self.pending.push(PendingSourceProgress::Bytes(phase, archive_path.to_owned(), delta));
+            }
+        }
+    }
+
+    pub fn discard_pending(&mut self) {
+        for event in self.pending.drain(..) {
+            if let PendingSourceProgress::Phase(phase) = event {
+                self.sink.phase_started(phase);
+            }
+        }
+    }
+
+    pub fn flush_pending(&mut self) {
+        // Volume sizing can discard one or more planning passes before the
+        // final layout is known. Keep phase events for visibility, but count
+        // planning bytes from only the final pass.
+        let final_planning_pass = self.pending.iter().rposition(|event| matches!(event, PendingSourceProgress::Phase(ArchiveWritePhase::PlanningPayload)));
+        for (index, event) in self.pending.drain(..).enumerate() {
+            match event {
+                PendingSourceProgress::Phase(phase) => self.sink.phase_started(phase),
+                PendingSourceProgress::Bytes(ArchiveWritePhase::PlanningPayload, _, _) if final_planning_pass.is_some_and(|start| index < start) => {}
+                PendingSourceProgress::Bytes(phase, path, bytes) => self.sink.source_bytes_read(phase, &path, bytes),
             }
         }
     }
@@ -675,12 +746,79 @@ pub(crate) fn progress_sources<'a, S: RegularFileSource>(
     (sources, state)
 }
 
+pub(crate) fn write_archive_with_source_recovery<S, O, F>(
+    files: &[S],
+    sink: &mut O,
+    progress: Option<&SourceProgressHandle<'_>>,
+    mut write_attempt: F,
+) -> Result<WrittenArchiveSummary, ArchiveWriteError>
+where
+    S: RegularFileSource,
+    O: ArchiveWriteSink,
+    F: FnMut(&[&S], &mut O) -> Result<WrittenArchiveSummary, ArchiveWriteError>,
+{
+    let mut remaining = (0..files.len()).collect::<Vec<_>>();
+    let mut outcomes = Vec::new();
+    loop {
+        let attempt_sources = remaining.iter().map(|&index| &files[index]).collect::<Vec<_>>();
+        match write_attempt(&attempt_sources, sink) {
+            Ok(mut summary) => {
+                summary.entry_outcomes.extend(outcomes);
+                summary.operation_outcome = if summary.entry_outcomes.is_empty() { OperationOutcome::Complete } else { OperationOutcome::Partial };
+                if let Some(progress) = progress {
+                    progress.borrow_mut().flush_pending();
+                }
+                return Ok(summary);
+            }
+            Err(error) => {
+                let ArchiveWriteError::SourceFailure { archive_path, stage, output_started, source } = error else {
+                    if let Some(progress) = progress {
+                        progress.borrow_mut().discard_pending();
+                    }
+                    return Err(error);
+                };
+                if output_started && !sink.can_restart_archive() {
+                    if let Some(progress) = progress {
+                        progress.borrow_mut().discard_pending();
+                    }
+                    return Err(ArchiveWriteError::SourceFailure { archive_path, stage, output_started, source });
+                }
+                let Some(position) = remaining.iter().position(|&index| files[index].archive_path() == archive_path) else {
+                    if let Some(progress) = progress {
+                        progress.borrow_mut().discard_pending();
+                    }
+                    return Err(ArchiveWriteError::SourceFailure { archive_path, stage, output_started, source });
+                };
+                remaining.remove(position);
+                outcomes.push(ArchiveEntryOutcome {
+                    archive_path: archive_path.clone(),
+                    stage: match stage {
+                        SourceFailureStage::Open => ArchiveEntryStage::SourceOpen,
+                        SourceFailureStage::Read => ArchiveEntryStage::SourceRead,
+                    },
+                    disposition: ArchiveEntryDisposition::Skipped,
+                    cause: source.to_string(),
+                    format_error: None,
+                });
+                if let Some(progress) = progress {
+                    progress.borrow_mut().discard_pending();
+                }
+            }
+        }
+    }
+}
+
 /// Streaming destination for archive volumes and optional bootstrap sidecar.
 ///
 /// Calls arrive in archive order for each volume, but records are interleaved
 /// across volumes according to the archive stripe layout.
 pub trait ArchiveWriteSink {
     fn begin_archive(&mut self, volume_count: usize) -> Result<(), ArchiveWriteError>;
+    /// Return true when a subsequent `begin_archive` discards every byte in the
+    /// current uncommitted attempt. Incremental external sinks default to false.
+    fn can_restart_archive(&self) -> bool {
+        false
+    }
     fn write_volume(&mut self, volume_index: usize, bytes: &[u8]) -> Result<(), ArchiveWriteError>;
     fn write_bootstrap_sidecar(&mut self, bytes: &[u8]) -> Result<(), ArchiveWriteError>;
 }
@@ -693,6 +831,8 @@ pub struct WrittenArchiveSummary {
     pub archive_uuid: [u8; 16],
     pub session_id: [u8; 16],
     pub timings: WriterTimings,
+    pub entry_outcomes: Vec<ArchiveEntryOutcome>,
+    pub operation_outcome: OperationOutcome,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -726,6 +866,10 @@ impl ArchiveWriteSink for MemoryArchiveSink {
         self.volumes = vec![Vec::new(); volume_count];
         self.bootstrap_sidecar.clear();
         Ok(())
+    }
+
+    fn can_restart_archive(&self) -> bool {
+        true
     }
 
     fn write_volume(&mut self, volume_index: usize, bytes: &[u8]) -> Result<(), ArchiveWriteError> {
@@ -766,6 +910,8 @@ pub(crate) struct TarMember {
     pub mode: u32,
     pub mtime: ArchiveTimestamp,
     pub portable_metadata: PortableFileMetadata,
+    pub file_entry_flags: u32,
+    pub metadata_omissions: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -984,6 +1130,8 @@ pub(crate) struct StreamingRegularMember {
     pub mode: u32,
     pub mtime: ArchiveTimestamp,
     pub portable_metadata: PortableFileMetadata,
+    pub file_entry_flags: u32,
+    pub metadata_omissions: Vec<String>,
 }
 
 pub(crate) struct WriterEmissionState {
@@ -1253,12 +1401,18 @@ where
     O: ArchiveWriteSink,
 {
     let (progress_files, progress_state) = progress_sources(files, progress);
-    write_single_pass_archive_to_sink(master_key, options, kdf_params, root_auth, authenticator, None, sink, Some(&progress_state), |writer| {
+    let result = write_single_pass_archive_to_sink(master_key, options, kdf_params, root_auth, authenticator, None, sink, Some(&progress_state), |writer| {
         for file in &progress_files {
             writer.write_regular_member_from_source(file)?;
         }
         Ok(())
-    })
+    });
+    if result.is_ok() {
+        progress_state.borrow_mut().flush_pending();
+    } else {
+        progress_state.borrow_mut().discard_pending();
+    }
+    result
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1374,7 +1528,9 @@ pub(crate) fn write_archive_inner(
 pub(crate) fn format_error_from_archive_write_error(error: ArchiveWriteError) -> FormatError {
     match error {
         ArchiveWriteError::Format(error) => error,
-        ArchiveWriteError::Io(_) => FormatError::WriterInvariant("in-memory archive writer returned I/O"),
+        ArchiveWriteError::SourceFailure { .. } | ArchiveWriteError::Cancelled | ArchiveWriteError::Io(_) => {
+            FormatError::WriterInvariant("in-memory archive writer returned I/O")
+        }
     }
 }
 
@@ -1388,6 +1544,40 @@ pub(crate) fn writer_subkeys(master_key: &MasterKey, aead_algo: AeadAlgo, archiv
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn write_archive_stream_inner<S, O>(
+    files: &[S],
+    master_key: &MasterKey,
+    options: WriterOptions,
+    dictionary: Option<&[u8]>,
+    kdf_params: &KdfParams,
+    root_auth: Option<RootAuthWriterConfig<'_>>,
+    authenticator: Option<&mut RootAuthAuthenticator<'_>>,
+    key_wrap_records: Option<&KeyWrapRecordSource>,
+    sink: &mut O,
+    progress: Option<&SourceProgressHandle<'_>>,
+) -> Result<WrittenArchiveSummary, ArchiveWriteError>
+where
+    S: RegularFileSource,
+    O: ArchiveWriteSink,
+{
+    let mut authenticator = authenticator;
+    write_archive_with_source_recovery(files, sink, progress, |attempt_files, sink| {
+        write_archive_stream_attempt(
+            attempt_files,
+            master_key,
+            options,
+            dictionary,
+            kdf_params,
+            root_auth,
+            authenticator.as_deref_mut(),
+            key_wrap_records,
+            sink,
+            progress,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_archive_stream_attempt<S, O>(
     files: &[S],
     master_key: &MasterKey,
     options: WriterOptions,
@@ -1555,6 +1745,8 @@ impl<O: ArchiveWriteSink> StreamingArchiveWriter<'_, O> {
             mode: source.mode(),
             mtime: source.mtime(),
             portable_metadata: source.portable_metadata(),
+            file_entry_flags: 0,
+            metadata_omissions: Vec::new(),
         };
         if member.entry_kind != SourceEntryKind::Regular && member.file_data_size != 0 {
             return Err(FormatError::WriterInvariant("non-regular source has non-zero file data size").into());
@@ -1571,7 +1763,12 @@ impl<O: ArchiveWriteSink> StreamingArchiveWriter<'_, O> {
             member.mtime,
             &member.portable_metadata,
         )?;
+        let file_entry_flags = layout.file_entry_flags;
+        let metadata_omissions = layout.metadata_omissions.clone();
         let member_group_size = primary_member_layout_size(&layout, source_payload_size)?;
+        let mut member = member;
+        member.file_entry_flags = file_entry_flags;
+        member.metadata_omissions = metadata_omissions;
         let mut reader = StreamingMemberReader::from_source(source, &member.portable_metadata, layout, source_payload_size)?;
         self.write_prebuilt_member(member, &mut reader, member_group_size)
     }
@@ -1595,13 +1792,17 @@ impl<O: ArchiveWriteSink> StreamingArchiveWriter<'_, O> {
             mode: member.mode,
             mtime: member.mtime,
             portable_metadata: member.portable_metadata,
+            file_entry_flags: member.file_entry_flags,
+            metadata_omissions: member.metadata_omissions,
         });
         let mut member_offset = 0u64;
         while member_offset < member_group_size {
             let remaining = member_group_size - member_offset;
             let max_chunk = remaining.min(self.options.chunk_size as u64);
             let mut chunk = vec![0u8; to_usize_writer(max_chunk, "payload chunk")?];
-            reader.read_exact(&mut chunk).map_err(ArchiveWriteError::Io)?;
+            reader
+                .read_exact(&mut chunk)
+                .map_err(|error| ArchiveWriteError::source_read(&String::from_utf8_lossy(&self.tar_members[member_index].path), error, true))?;
             let mut chunk_len = chunk.len();
             let frame = loop {
                 let candidate = &chunk[..chunk_len];

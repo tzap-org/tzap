@@ -208,6 +208,8 @@ fn writer_partitions_multiple_default_sized_index_shards() {
             mode: 0o644,
             mtime: ArchiveTimestamp::UNIX_EPOCH,
             portable_metadata: PortableFileMetadata::default(),
+            file_entry_flags: EXTENDED_METADATA_V1,
+            metadata_omissions: Vec::new(),
         })
         .collect::<Vec<_>>();
 
@@ -262,6 +264,8 @@ fn writer_builds_directory_hint_rows_for_ancestor_directories() {
                 mode: 0o644,
                 mtime: ArchiveTimestamp::UNIX_EPOCH,
                 portable_metadata: PortableFileMetadata::default(),
+                file_entry_flags: EXTENDED_METADATA_V1,
+                metadata_omissions: Vec::new(),
             },
         }],
         vec![FileRow {
@@ -279,6 +283,8 @@ fn writer_builds_directory_hint_rows_for_ancestor_directories() {
                 mode: 0o644,
                 mtime: ArchiveTimestamp::UNIX_EPOCH,
                 portable_metadata: PortableFileMetadata::default(),
+                file_entry_flags: EXTENDED_METADATA_V1,
+                metadata_omissions: Vec::new(),
             },
         }],
     ];
@@ -331,6 +337,8 @@ fn directory_hint_rows_include_directory_members_own_paths() {
                     mode: 0o644,
                     mtime: ArchiveTimestamp::UNIX_EPOCH,
                     portable_metadata: PortableFileMetadata::default(),
+                    file_entry_flags: EXTENDED_METADATA_V1,
+                    metadata_omissions: Vec::new(),
                 },
             },
             // Leaf empty directory: its own path is not an ancestor of any member.
@@ -349,6 +357,8 @@ fn directory_hint_rows_include_directory_members_own_paths() {
                     mode: 0o755,
                     mtime: ArchiveTimestamp::UNIX_EPOCH,
                     portable_metadata: PortableFileMetadata::default(),
+                    file_entry_flags: EXTENDED_METADATA_V1,
+                    metadata_omissions: Vec::new(),
                 },
             },
         ],
@@ -369,6 +379,8 @@ fn directory_hint_rows_include_directory_members_own_paths() {
                     mode: 0o755,
                     mtime: ArchiveTimestamp::UNIX_EPOCH,
                     portable_metadata: PortableFileMetadata::default(),
+                    file_entry_flags: EXTENDED_METADATA_V1,
+                    metadata_omissions: Vec::new(),
                 },
             },
             FileRow {
@@ -386,6 +398,8 @@ fn directory_hint_rows_include_directory_members_own_paths() {
                     mode: 0o644,
                     mtime: ArchiveTimestamp::UNIX_EPOCH,
                     portable_metadata: PortableFileMetadata::default(),
+                    file_entry_flags: EXTENDED_METADATA_V1,
+                    metadata_omissions: Vec::new(),
                 },
             },
             // Deepest member of a directory-only chain: also a leaf directory.
@@ -404,6 +418,8 @@ fn directory_hint_rows_include_directory_members_own_paths() {
                     mode: 0o755,
                     mtime: ArchiveTimestamp::UNIX_EPOCH,
                     portable_metadata: PortableFileMetadata::default(),
+                    file_entry_flags: EXTENDED_METADATA_V1,
+                    metadata_omissions: Vec::new(),
                 },
             },
         ],
@@ -698,6 +714,54 @@ fn regular_file_writer_serializes_portable_creation_and_access_times() {
     assert_eq!(parsed.v45_metadata.primary_records.get("atime").map(Vec::as_slice), Some(b"1700000000.987654321".as_slice()));
 }
 
+#[test]
+fn malformed_optional_profiles_are_dropped_without_desynchronizing_file_flags() {
+    let key = MasterKey::from_raw_key(&[0x46; 32]).unwrap();
+    let metadata = PortableFileMetadata {
+        native: NativeFileMetadata { required_profiles: vec!["bad profile".into()], ..NativeFileMetadata::default() },
+        ..PortableFileMetadata::default()
+    };
+    let sources =
+        [RegularFile { path: "bad-metadata.txt", contents: b"keep content", mode: 0o644, mtime: ArchiveTimestamp::UNIX_EPOCH, portable_metadata: metadata }];
+    let mut sink = MemoryArchiveSink::default();
+    let summary = write_archive_sources_to_sink(&sources, &key, single_volume_metadata_test_options(), None, &KdfParams::Raw, None, None, &mut sink).unwrap();
+    assert_eq!(summary.operation_outcome, OperationOutcome::Partial);
+    assert_eq!(summary.entry_outcomes.len(), 1);
+    assert_eq!(summary.entry_outcomes[0].archive_path, "bad-metadata.txt");
+    assert_eq!(summary.entry_outcomes[0].disposition, ArchiveEntryDisposition::KeptWithoutOptionalMetadata);
+    let opened = open_archive(&sink.volumes[0], &key).unwrap();
+
+    assert_eq!(opened.extract_file("bad-metadata.txt").unwrap(), Some(b"keep content".to_vec()));
+    opened.verify().unwrap();
+}
+
+#[test]
+fn invalid_auxiliary_record_is_omitted_and_later_record_keeps_canonical_ordinal() {
+    let key = MasterKey::from_raw_key(&[0x47; 32]).unwrap();
+    let metadata = PortableFileMetadata {
+        native: NativeFileMetadata {
+            required_profiles: vec![POSIX_PROFILE.into()],
+            auxiliary_records: vec![
+                NativeAuxiliaryMetadata::new("invalid kind", POSIX_PROFILE, RestoreClass::SameOs, b"drop".to_vec()),
+                NativeAuxiliaryMetadata::new("x.good", POSIX_PROFILE, RestoreClass::SameOs, b"keep metadata".to_vec()),
+            ],
+            ..NativeFileMetadata::default()
+        },
+        ..PortableFileMetadata::default()
+    };
+    let sources =
+        [RegularFile { path: "auxiliary.txt", contents: b"keep content", mode: 0o644, mtime: ArchiveTimestamp::UNIX_EPOCH, portable_metadata: metadata }];
+    let mut sink = MemoryArchiveSink::default();
+    let summary = write_archive_sources_to_sink(&sources, &key, single_volume_metadata_test_options(), None, &KdfParams::Raw, None, None, &mut sink).unwrap();
+
+    assert_eq!(summary.operation_outcome, OperationOutcome::Partial);
+    assert_eq!(summary.entry_outcomes.len(), 1);
+    assert_eq!(summary.entry_outcomes[0].disposition, ArchiveEntryDisposition::KeptWithoutOptionalMetadata);
+    let opened = open_archive(&sink.volumes[0], &key).unwrap();
+    assert_eq!(opened.extract_file("auxiliary.txt").unwrap(), Some(b"keep content".to_vec()));
+    opened.verify().unwrap();
+}
+
 /// Regression test for a bug found via mobile (iOS/Android) real-file
 /// archive creation: `source_os` values in tzap-core's generic "other-unix"
 /// bucket (anything that isn't linux/macos/windows, including iOS and
@@ -887,12 +951,11 @@ fn hardlink_writer_rejects_native_file_object_metadata() {
 }
 
 #[test]
-fn regular_file_writer_rejects_reserved_portable_attribute_bits() {
+fn regular_file_writer_drops_reserved_portable_attribute_bits() {
     let portable_metadata = PortableFileMetadata { attributes: Some(1 << 4), ..PortableFileMetadata::default() };
-    assert_eq!(
-        build_regular_file_member_group(b"attributes.txt", b"data", 0o644, ArchiveTimestamp::UNIX_EPOCH, &portable_metadata,).unwrap_err(),
-        FormatError::WriterUnsupported("portable attributes contain reserved bits")
-    );
+    let group = build_regular_file_member_group(b"attributes.txt", b"data", 0o644, ArchiveTimestamp::UNIX_EPOCH, &portable_metadata).unwrap();
+    let parsed = parse_tar_member_group(&group, 4096).unwrap();
+    assert_eq!(parsed.v45_metadata.portable_mirror.attributes, Some(0));
 }
 
 #[test]
@@ -1036,7 +1099,10 @@ fn streamed_auxiliary_sources_work_across_writer_modes_and_verify_digest() {
 
     source.metadata.native.auxiliary_records[0].streamed_payload.as_mut().unwrap().sha256[0] ^= 1;
     let mut rejected = MemoryArchiveSink::default();
-    assert!(write_archive_sources_to_sink(std::slice::from_ref(&source), &key, options, None, &KdfParams::Raw, None, None, &mut rejected,).is_err());
+    let degraded = write_archive_sources_to_sink(std::slice::from_ref(&source), &key, options, None, &KdfParams::Raw, None, None, &mut rejected).unwrap();
+    assert_eq!(degraded.operation_outcome, crate::format::OperationOutcome::Partial);
+    assert_eq!(degraded.entry_outcomes.len(), 1);
+    open_archive(&rejected.volumes[0], &key).unwrap().verify_content().unwrap();
 }
 
 #[test]
@@ -1890,7 +1956,7 @@ fn sink_writer_progress_reports_each_volume_size_replanning_attempt() {
         assert_eq!(*phases, [ArchiveWritePhase::PlanningPayload, ArchiveWritePhase::PlanningMetadata,]);
     }
     assert_eq!(&progress.phases[planning_attempts * 2..], [ArchiveWritePhase::EmittingPayload, ArchiveWritePhase::EmittingMetadata,]);
-    assert_eq!(progress.bytes_for(ArchiveWritePhase::PlanningPayload), file_size as u64 * planning_attempts as u64,);
+    assert_eq!(progress.bytes_for(ArchiveWritePhase::PlanningPayload), file_size as u64, "discarded planning attempts must not count source bytes");
     assert_eq!(progress.bytes_for(ArchiveWritePhase::EmittingPayload), file_size as u64,);
 }
 
@@ -2023,6 +2089,81 @@ impl Read for GeneratedReader {
         stats.max_read_request = stats.max_read_request.max(out.len());
         Ok(count)
     }
+}
+
+struct BestEffortTestSource {
+    path: &'static str,
+    fail_open: bool,
+    fail_after_bytes: Option<usize>,
+}
+
+impl RegularFileSource for BestEffortTestSource {
+    fn archive_path(&self) -> &str {
+        self.path
+    }
+
+    fn file_data_size(&self) -> u64 {
+        32
+    }
+
+    fn mode(&self) -> u32 {
+        0o644
+    }
+
+    fn mtime(&self) -> ArchiveTimestamp {
+        ArchiveTimestamp::UNIX_EPOCH
+    }
+
+    fn open(&self) -> Result<Box<dyn Read + '_>, ArchiveWriteError> {
+        if self.fail_open {
+            return Err(ArchiveWriteError::Io(io::Error::new(io::ErrorKind::NotFound, "source vanished")));
+        }
+        if let Some(limit) = self.fail_after_bytes {
+            return Ok(Box::new(FailAfterBytes { remaining: limit }));
+        }
+        Ok(Box::new(Cursor::new(vec![self.path.as_bytes()[0]; 32])))
+    }
+}
+
+struct FailAfterBytes {
+    remaining: usize,
+}
+
+impl Read for FailAfterBytes {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if self.remaining == 0 {
+            return Err(io::Error::other("source read failed"));
+        }
+        let count = out.len().min(self.remaining);
+        out[..count].fill(b'x');
+        self.remaining -= count;
+        Ok(count)
+    }
+}
+
+#[test]
+fn source_failures_skip_only_the_member_and_replan() {
+    use crate::format::{ArchiveEntryDisposition, ArchiveEntryStage};
+
+    let key = MasterKey::from_raw_key(&[32; 32]).unwrap();
+    let files = [
+        BestEffortTestSource { path: "open-fails", fail_open: true, fail_after_bytes: None },
+        BestEffortTestSource { path: "read-fails", fail_open: false, fail_after_bytes: Some(7) },
+        BestEffortTestSource { path: "healthy", fail_open: false, fail_after_bytes: None },
+    ];
+    let mut sink = MemoryArchiveSink::default();
+    let options = WriterOptions { stripe_width: 1, volume_loss_tolerance: 0, bit_rot_buffer_pct: 0, ..WriterOptions::default() };
+    let summary = write_archive_sources_to_sink_ordered_parallel(&files, &key, options, &KdfParams::Raw, None, None, &mut sink).unwrap();
+
+    assert_eq!(summary.entry_outcomes.len(), 2);
+    assert_eq!(summary.entry_outcomes[0].archive_path, "open-fails");
+    assert_eq!(summary.entry_outcomes[0].stage, ArchiveEntryStage::SourceOpen);
+    assert_eq!(summary.entry_outcomes[1].archive_path, "read-fails");
+    assert_eq!(summary.entry_outcomes[1].stage, ArchiveEntryStage::SourceRead);
+    assert!(summary.entry_outcomes.iter().all(|outcome| outcome.disposition == ArchiveEntryDisposition::Skipped));
+    let archive = open_archive(&sink.volumes[0], &key).unwrap();
+    archive.verify_content().unwrap();
+    assert_eq!(archive.list_files().unwrap().iter().map(|entry| entry.path.as_str()).collect::<Vec<_>>(), ["healthy"]);
 }
 
 /// A sink that fails on a chosen write, so the writer's behaviour on a mid-archive
@@ -2259,6 +2400,8 @@ fn test_file_row(idx: usize, path_hash: [u8; 8]) -> FileRow {
             mode: 0o644,
             mtime: ArchiveTimestamp::UNIX_EPOCH,
             portable_metadata: PortableFileMetadata::default(),
+            file_entry_flags: EXTENDED_METADATA_V1,
+            metadata_omissions: Vec::new(),
         },
     }
 }

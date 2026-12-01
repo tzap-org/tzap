@@ -2425,6 +2425,7 @@ pub(crate) fn is_source_os(value: &str) -> bool {
 /// `v45_portable_file_entry_flags` must predict `HAS_NATIVE_METADATA` under
 /// the identical condition, or the flags it predicts disagree with the ones
 /// actually written.
+#[cfg(test)]
 pub(crate) fn source_os_requires_posix_profile(source_os: &str) -> bool {
     matches!(source_os, "freebsd" | "netbsd" | "openbsd" | "solaris" | "other-unix")
 }
@@ -2439,7 +2440,7 @@ fn valid_profile_token(value: &str) -> bool {
         && value.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'.' | b'_'))
 }
 
-fn is_valid_profile_id(value: &str) -> bool {
+pub(crate) fn is_valid_profile_id(value: &str) -> bool {
     if is_known_profile(value) {
         return true;
     }

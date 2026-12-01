@@ -177,15 +177,23 @@ pub(crate) fn run_extract(quiet: bool, args: ExtractArgs) -> Result<()> {
         allow_absolute_symlinks,
         sync_published_files: fsync,
     };
-    let diagnostics = if paths.is_empty() {
-        opened.extract_indexed_files_to(&root, options, reader_options.jobs)?
+    let report = if paths.is_empty() {
+        opened.extract_indexed_files_report_to(&root, options, reader_options.jobs)?
     } else {
-        opened.extract_selected_files_to(&paths, &root, options, reader_options.jobs)?
+        opened.extract_selected_files_report_to(&paths, &root, options, reader_options.jobs)?
     };
-    for (path, diagnostics) in diagnostics {
+    for (path, diagnostics) in report.restored {
         extracted_count = extracted_count.checked_add(1).ok_or_else(|| anyhow!("extracted path count overflow"))?;
         degraded_metadata_count = degraded_metadata_count.checked_add(diagnostics.len() as u64).ok_or_else(|| anyhow!("degraded metadata count overflow"))?;
         emit_member_metadata_diagnostics(quiet, &path, &diagnostics)?;
+    }
+    for outcome in &report.entry_outcomes {
+        if matches!(outcome.disposition, tzap_core::format::ArchiveEntryDisposition::Skipped | tzap_core::format::ArchiveEntryDisposition::FailedEntry) {
+            eprintln!("warning: skipped {} during {}: {}", outcome.archive_path, outcome.stage, outcome.cause);
+        }
+    }
+    if report.operation_outcome == tzap_core::format::OperationOutcome::Partial {
+        mark_archive_incomplete();
     }
     emit_success_summary(quiet, &format!("extracted {extracted_count} file(s), {degraded_metadata_count} degraded metadata items to {}", root.display()))?;
     Ok(())

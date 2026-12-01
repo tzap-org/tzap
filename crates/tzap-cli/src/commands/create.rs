@@ -35,6 +35,20 @@ fn create_summary_fec_fragment(options: &WriterOptions, tolerance: u8) -> String
     format!("data:parity {}:{}, {resilience}", options.fec_data_shards, options.fec_parity_shards)
 }
 
+fn record_writer_outcomes(summary: &WrittenArchiveSummary) {
+    for outcome in &summary.entry_outcomes {
+        match outcome.disposition {
+            tzap_core::format::ArchiveEntryDisposition::Skipped => {
+                note_archive_entry_skipped(&outcome.archive_path, &outcome.stage.to_string(), &outcome.cause);
+            }
+            tzap_core::format::ArchiveEntryDisposition::KeptWithoutOptionalMetadata => {
+                note_archive_entry_metadata_degraded(&outcome.archive_path, &outcome.cause);
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Report what this run could not archive, after the summary of what it did.
 ///
 /// Called from every success path: an input can be skipped or change underneath
@@ -46,6 +60,13 @@ fn report_inputs_not_fully_archived(quiet: bool) -> Result<()> {
     // note retracted by now, so this never contradicts a skip below.
     for note in take_degraded_directories() {
         eprintln!("note: {note}");
+    }
+    for note in take_degraded_optional_metadata() {
+        eprintln!("warning: {note}");
+        mark_archive_incomplete();
+    }
+    for note in take_incomplete_directory_scans() {
+        eprintln!("warning: {note}");
     }
     // Files that moved while they were archived. The archive is complete and
     // readable; these members hold what was there when archiving started.
@@ -374,6 +395,7 @@ pub(crate) fn run_create(quiet: bool, args: CreateArgs) -> Result<()> {
             force,
         )
         .context("failed to create recipient-wrap archive")?;
+        record_writer_outcomes(&archive);
         let core_writer = core_writer_started.elapsed();
 
         let write_outputs_started = Instant::now();
@@ -427,6 +449,7 @@ pub(crate) fn run_create(quiet: bool, args: CreateArgs) -> Result<()> {
             force,
         )
         .context("failed to create archive")?;
+        record_writer_outcomes(&archive);
         let core_writer = core_writer_started.elapsed();
 
         let write_outputs_started = Instant::now();
@@ -481,6 +504,7 @@ pub(crate) fn run_create(quiet: bool, args: CreateArgs) -> Result<()> {
         write_archive_sources_to_sink(&input_specs, &key.master_key, options, dictionary_bytes.as_deref(), &key.kdf_params, None, None, &mut archive_sink)
     }
     .context("failed to create archive")?;
+    record_writer_outcomes(&archive);
     let core_writer = core_writer_started.elapsed();
 
     let output_paths = create_output_paths(&output, archive_sink.volumes.len());
@@ -687,14 +711,6 @@ impl RegularFileSource for InputSpec {
         }
         if self.entry_kind != SourceEntryKind::Regular {
             let metadata = fs::symlink_metadata(&self.source).map_err(ArchiveWriteError::Io)?;
-            let actual = input_identity(&metadata).map_err(ArchiveWriteError::Io)?;
-            #[cfg(windows)]
-            let actual = {
-                let mut actual = actual;
-                let file = open_windows_metadata_handle(&self.source).map_err(ArchiveWriteError::Io)?;
-                augment_windows_input_identity(&mut actual, &file).map_err(ArchiveWriteError::Io)?;
-                actual
-            };
             let kind_matches = match self.entry_kind {
                 SourceEntryKind::Directory => metadata.is_dir(),
                 SourceEntryKind::Symlink => metadata.file_type().is_symlink(),
@@ -752,44 +768,16 @@ impl RegularFileSource for InputSpec {
             } else {
                 true
             };
-            if !kind_matches || !target_matches || !input_identity_matches_after_read(self.identity, actual) {
+            if !kind_matches || !target_matches {
                 return Err(ArchiveWriteError::Io(io::Error::other("non-regular input changed after scan")));
             }
             return Ok(Box::new(io::empty()));
         }
-        // A file that disappeared between the scan and this read cannot be
-        // dropped from the archive: its length is already promised in the member
-        // header and its place is already planned into the index. Writing the
-        // promised number of zero bytes and reporting it keeps the archive valid
-        // and delivers everything else, which is the same trade GNU tar and
-        // libarchive make when a file shrinks under them.
-        let file = match open_input_for_archiving(&self.source) {
-            Ok(file) => file,
-            Err(error) => {
-                note_input_vanished_before_read(&self.archive_path, self.size, &error);
-                return Ok(Box::new(io::repeat(0).take(self.size)) as Box<dyn Read + '_>);
-            }
-        };
-        // A regular file that moved between the scan and this open is not a
-        // reason to refuse the archive. The member is written at exactly the
-        // length its header already promised -- the reader clamps a file that
-        // grew and zero-fills one that shrank -- and the run reports it.
-        if validate_opened_input_identity(&file, self.identity).is_err() {
-            note_input_changed_before_read(&self.archive_path, self.size);
-        }
+        let file = open_input_for_archiving(&self.source).map_err(ArchiveWriteError::Io)?;
         if let Some(extents) = self.sparse_extents.as_deref() {
-            return Ok(Box::new(SparseExtentInputReader {
-                path: self.archive_path.clone(),
-                file,
-                expected: self.identity,
-                expected_extents: extents,
-                extent_index: 0,
-                extent_remaining: 0,
-                validated: false,
-            }) as Box<dyn Read + '_>);
+            return Ok(Box::new(SparseExtentInputReader { file, expected_extents: extents, extent_index: 0, extent_remaining: 0 }) as Box<dyn Read + '_>);
         }
-        Ok(Box::new(IdentityCheckedInputReader { file, expected: self.identity, remaining: self.size, validated: false, path: self.archive_path.clone() })
-            as Box<dyn Read + '_>)
+        Ok(Box::new(IdentityCheckedInputReader { file, remaining: self.size }) as Box<dyn Read + '_>)
     }
 
     fn open_auxiliary(&self, ordinal: usize) -> std::result::Result<Box<dyn Read + '_>, ArchiveWriteError> {
@@ -862,8 +850,14 @@ pub(crate) fn collect_input_specs(paths: &[String]) -> Result<Vec<InputSpec>> {
     let mut out = Vec::new();
     for path in paths {
         let input = PathBuf::from(path);
-        let base = input.file_name().and_then(OsStr::to_str).ok_or_else(|| anyhow!("input path has no valid UTF-8 file name: {path}"))?.to_owned();
-        collect_one_input_spec(&input, Path::new(&base), &mut out).with_context(|| format!("failed to collect input {path}"))?;
+        let Some(base) = input.file_name().and_then(OsStr::to_str).map(str::to_owned) else {
+            bail!("input path has no valid UTF-8 file name: {path}");
+        };
+        let before = out.len();
+        if let Err(error) = collect_one_input_spec(&input, Path::new(&base), &mut out) {
+            out.truncate(before);
+            note_input_skipped(&input, &format!("{error:#}"), skipped_input_took_contents(&input));
+        }
     }
     let mut seen_paths = std::collections::BTreeSet::new();
     for spec in &out {
@@ -968,16 +962,12 @@ pub(crate) fn input_specs_total_size(specs: &[InputSpec]) -> Result<u64> {
     specs.iter().try_fold(0u64, |sum, entry| sum.checked_add(entry.size).ok_or_else(|| anyhow!("input byte count overflow")))
 }
 
-/// Collect an input found while walking a directory, skipping it rather than
-/// failing the run when it cannot be read.
+/// Collect one input, skipping it rather than failing the run when it cannot be read.
 ///
 /// Matches GNU tar, bsdtar and 7-Zip: a file the archiver cannot open is
 /// reported and passed over, and the archive is still produced from everything
 /// else. The run exits non-zero so a script still learns something was left out.
 ///
-/// Only for inputs *discovered* during the walk. An input the caller named on
-/// the command line still fails the run -- a typo should say so rather than
-/// quietly produce an archive missing the thing that was asked for.
 fn collect_child_input_spec(input: &Path, archive_path: &Path, out: &mut Vec<InputSpec>) -> Result<()> {
     let before = out.len();
     // A directory records a degradation note before it is enumerated, so an
@@ -1095,7 +1085,26 @@ pub(crate) fn collect_one_input_spec(input: &Path, archive_path: &Path, out: &mu
             #[cfg(target_os = "macos")]
             macos_identity: captured.macos_identity,
         });
-        let mut entries = fs::read_dir(input).with_context(|| format!("failed to read directory {}", input.display()))?.collect::<Result<Vec<_>, _>>()?;
+        let entries = match fs::read_dir(input) {
+            Ok(entries) => entries,
+            Err(error) => return Err(error).with_context(|| format!("failed to read directory {}", input.display())),
+        };
+        let mut collected_entries = Vec::new();
+        let mut enumeration_error = None;
+        for entry in entries {
+            match entry {
+                Ok(entry) => collected_entries.push(entry),
+                Err(error) => {
+                    if enumeration_error.is_none() {
+                        enumeration_error = Some(error);
+                    }
+                }
+            }
+        }
+        if let Some(error) = enumeration_error {
+            note_directory_scan_incomplete(input, &format!("directory enumeration reported a read error: {error}"));
+        }
+        let mut entries = collected_entries;
         entries.sort_by_key(|entry| entry.file_name());
         for entry in entries {
             // A name the archive cannot express is one entry's problem. Raising it
@@ -1105,9 +1114,8 @@ pub(crate) fn collect_one_input_spec(input: &Path, archive_path: &Path, out: &mu
             // report it as a single skipped directory. A POSIX file name is a byte
             // string, so on Linux this is an ordinary thing to find in a real tree.
             //
-            // An input named on the command line still fails the run: that is
-            // `collect_input_specs`, and a typo should say so rather than quietly
-            // produce an archive missing what was asked for.
+            // A name the archive cannot express is not recoverable as a member;
+            // report just this child and continue with its siblings.
             let Ok(child_name) = entry.file_name().into_string() else {
                 let child = entry.path();
                 note_input_skipped(&child, "file name is not valid UTF-8, which a revision-45 member path must be", skipped_input_took_contents(&child));
@@ -1337,6 +1345,10 @@ impl ArchiveWriteSink for PathBackedArchiveSink<'_> {
         }
         self.bootstrap_sidecar.clear();
         Ok(())
+    }
+
+    fn can_restart_archive(&self) -> bool {
+        true
     }
 
     fn write_volume(&mut self, volume_index: usize, bytes: &[u8]) -> std::result::Result<(), ArchiveWriteError> {

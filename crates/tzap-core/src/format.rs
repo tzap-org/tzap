@@ -63,12 +63,100 @@ pub enum ArchiveWriteError {
     #[error(transparent)]
     Format(#[from] FormatError),
 
-    // The cause belongs in the message, not only in `source()`. Rendered through
-    // the CLI's diagnostic this read as "archive I/O failed: check filesystem
-    // state", which told the user nothing -- the real cause, "input X changed
-    // during read", was there but never shown.
+    #[error("source {stage} failed for {archive_path}: {source}")]
+    SourceFailure {
+        archive_path: String,
+        stage: SourceFailureStage,
+        output_started: bool,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("archive creation was cancelled")]
+    Cancelled,
+
     #[error("archive I/O failed: {0}")]
     Io(#[source] std::io::Error),
+}
+
+impl ArchiveWriteError {
+    pub fn source_open(archive_path: &str, error: Self) -> Self {
+        match error {
+            Self::Io(source) => Self::SourceFailure { archive_path: archive_path.to_owned(), stage: SourceFailureStage::Open, output_started: true, source },
+            other => other,
+        }
+    }
+
+    pub fn source_read(archive_path: &str, source: std::io::Error, output_started: bool) -> Self {
+        Self::SourceFailure { archive_path: archive_path.to_owned(), stage: SourceFailureStage::Read, output_started, source }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceFailureStage {
+    Open,
+    Read,
+}
+
+impl std::fmt::Display for SourceFailureStage {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Open => "open",
+            Self::Read => "read",
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArchiveEntryStage {
+    Scan,
+    Metadata,
+    SourceOpen,
+    SourceRead,
+    WriteEntry,
+    DecodeEntry,
+    RestoreMetadata,
+    Destination,
+}
+
+impl std::fmt::Display for ArchiveEntryStage {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Scan => "scan",
+            Self::Metadata => "metadata",
+            Self::SourceOpen => "source-open",
+            Self::SourceRead => "source-read",
+            Self::WriteEntry => "write-entry",
+            Self::DecodeEntry => "decode-entry",
+            Self::RestoreMetadata => "restore-metadata",
+            Self::Destination => "destination",
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArchiveEntryDisposition {
+    Skipped,
+    KeptWithoutOptionalMetadata,
+    RestoredWithDegradation,
+    FailedEntry,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OperationOutcome {
+    Complete,
+    Partial,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchiveEntryOutcome {
+    pub archive_path: String,
+    pub stage: ArchiveEntryStage,
+    pub disposition: ArchiveEntryDisposition,
+    pub cause: String,
+    /// Typed format failure when a core decode/restore error caused this outcome.
+    pub format_error: Option<FormatError>,
 }
 pub const READER_MAX_ARGON2ID_T_COST: u32 = 100;
 pub const READER_MAX_ARGON2ID_PARALLELISM: u32 = 64;

@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::Write;
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 
@@ -11,8 +11,8 @@ use crate::crypto::{verify_integrity_tag, HmacDomain, MasterKey, Subkeys};
 use crate::entry_metadata::ArchiveTimestamp;
 use crate::fec::{encode_parity_gf16, repair_data_gf16};
 use crate::format::{
-    AeadAlgo, BlockKind, ExtractError, FormatError, KdfAlgo, VolumeFormatRevision, CRYPTO_HEADER_HMAC_LEN, MASTER_KEY_LEN, READER_MAX_ENVELOPE_TARGET_SIZE,
-    VOLUME_HEADER_LEN,
+    AeadAlgo, ArchiveEntryDisposition, ArchiveEntryOutcome, ArchiveEntryStage, BlockKind, ExtractError, FormatError, KdfAlgo, VolumeFormatRevision,
+    CRYPTO_HEADER_HMAC_LEN, MASTER_KEY_LEN, READER_MAX_ENVELOPE_TARGET_SIZE, VOLUME_HEADER_LEN,
 };
 use crate::metadata::{
     normalize_lookup_file_path, DirectoryHintShardEntry, DirectoryHintTable, EnvelopeEntry, FileEntry, FrameEntry, IndexRoot, IndexShard, MetadataLimits,
@@ -29,9 +29,10 @@ use crate::root_auth::{
 use crate::tar_model::replay_windows_descendant_metadata;
 use crate::tar_model::{
     inspect_streaming_tar_member_group, metadata_verification_report, parse_tar_member_group, plan_owned_member_restore, restore_phase,
-    restore_regular_file_metadata_to_open_file, restore_streaming_tar_member_group, stream_regular_tar_member_group_to_writer, validate_owned_restore_plan,
-    ExpectedMember, MetadataDiagnostic, MetadataVerificationReport, NoopTarStreamObserver, OwnedTarMember, SafeExtractionOptions, StreamingMemberExpectation,
-    TarEntryKind, TarMemberGroupReader, TarStreamFilesystemRestoreObserver, TarStreamObserver, TarStreamSummaryValidator, ValidatingRestoreObserver,
+    restore_regular_file_metadata_to_open_file, restore_streaming_tar_member_group, stream_regular_tar_member_group_to_writer,
+    validate_next_owned_restore_member, validate_owned_restore_plan, ExpectedMember, MetadataDiagnostic, MetadataVerificationReport, NoopTarStreamObserver,
+    OwnedTarMember, SafeExtractionOptions, StreamingMemberExpectation, TarEntryKind, TarMemberGroupReader, TarStreamFilesystemRestoreObserver,
+    TarStreamObserver, TarStreamSummaryValidator, ValidatingRestoreObserver,
 };
 use crate::wire::{BlockRecord, CryptoHeader, CryptoHeaderFixed, ManifestFooter, RootAuthFooterV1, VolumeHeader, VolumeTrailer};
 
@@ -320,6 +321,13 @@ pub struct ArchiveContentVerification<'a> {
     archive: &'a OpenedArchive,
     mode: ContentVerificationMode,
     metadata_report: Option<MetadataVerificationReport>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractedFilesReport {
+    pub restored: Vec<(String, Vec<MetadataDiagnostic>)>,
+    pub entry_outcomes: Vec<ArchiveEntryOutcome>,
+    pub operation_outcome: crate::format::OperationOutcome,
 }
 
 impl ArchiveContentVerification<'_> {
@@ -2037,7 +2045,15 @@ impl OpenedArchive {
         }
         entries.push((normalized_path.clone(), requested));
         let restored = self.extract_winning_index_entries_to(&shards, entries, root, options, 1)?;
+        if let Some(outcome) = restored
+            .entry_outcomes
+            .iter()
+            .find(|outcome| matches!(outcome.disposition, ArchiveEntryDisposition::Skipped | ArchiveEntryDisposition::FailedEntry))
+        {
+            return Err(outcome.format_error.unwrap_or(FormatError::FilesystemExtractionFailed("selected archive entry could not be restored")));
+        }
         restored
+            .restored
             .into_iter()
             .find_map(|(entry_path, diagnostics)| (entry_path == normalized_path).then_some(diagnostics))
             .map(Some)
@@ -2050,10 +2066,24 @@ impl OpenedArchive {
         options: SafeExtractionOptions,
         jobs: usize,
     ) -> Result<Vec<(String, Vec<MetadataDiagnostic>)>, FormatError> {
+        let report = self.extract_indexed_files_report_to(root, options, jobs)?;
+        if let Some(outcome) =
+            report.entry_outcomes.iter().find(|outcome| matches!(outcome.disposition, ArchiveEntryDisposition::Skipped | ArchiveEntryDisposition::FailedEntry))
+        {
+            return Err(outcome.format_error.unwrap_or(FormatError::FilesystemExtractionFailed("one or more archive entries could not be restored")));
+        }
+        Ok(report.restored)
+    }
+
+    pub fn extract_indexed_files_report_to(
+        &self,
+        root: &std::path::Path,
+        options: SafeExtractionOptions,
+        jobs: usize,
+    ) -> Result<ExtractedFilesReport, FormatError> {
         if jobs == 0 {
             return Err(FormatError::ReaderUnsupported("jobs must be at least 1"));
         }
-
         let shards = self.load_all_index_shards()?;
         let mut entries = final_index_entry_winners(&shards)?.into_iter().collect::<Vec<_>>();
         entries.sort_by_key(|(_, entry)| entry.start);
@@ -2072,6 +2102,22 @@ impl OpenedArchive {
         options: SafeExtractionOptions,
         jobs: usize,
     ) -> Result<Vec<(String, Vec<MetadataDiagnostic>)>, FormatError> {
+        let report = self.extract_selected_files_report_to(paths, root, options, jobs)?;
+        if let Some(outcome) =
+            report.entry_outcomes.iter().find(|outcome| matches!(outcome.disposition, ArchiveEntryDisposition::Skipped | ArchiveEntryDisposition::FailedEntry))
+        {
+            return Err(outcome.format_error.unwrap_or(FormatError::FilesystemExtractionFailed("one or more archive entries could not be restored")));
+        }
+        Ok(report.restored)
+    }
+
+    pub fn extract_selected_files_report_to(
+        &self,
+        paths: &[String],
+        root: &std::path::Path,
+        options: SafeExtractionOptions,
+        jobs: usize,
+    ) -> Result<ExtractedFilesReport, FormatError> {
         if jobs == 0 {
             return Err(FormatError::ReaderUnsupported("jobs must be at least 1"));
         }
@@ -2796,29 +2842,101 @@ impl OpenedArchive {
         root: &std::path::Path,
         options: SafeExtractionOptions,
         jobs: usize,
-    ) -> Result<Vec<(String, Vec<MetadataDiagnostic>)>, FormatError> {
+    ) -> Result<ExtractedFilesReport, FormatError> {
         if entries.is_empty() {
-            return Ok(Vec::new());
+            return Ok(ExtractedFilesReport { restored: Vec::new(), entry_outcomes: Vec::new(), operation_outcome: crate::format::OperationOutcome::Complete });
         }
-        // `entries` arrives sorted by tar member start, so consecutive entries share an
-        // envelope; one scratch per worker collapses what used to be one envelope load
-        // per member down to one per envelope.
-        let metadata = parallel_map_ref_with_state(
+        let decoded: Vec<Result<OwnedTarMember, FormatError>> = parallel_map_ref_with_state(
             &entries,
             jobs,
             || PayloadReadScratch::new(self),
             |scratch, (_, entry)| {
                 let shard = shards.get(entry.shard_index).ok_or(FormatError::InvalidArchive("winning FileEntry shard is out of bounds"))?;
-                self.decode_loaded_owned_tar_member_with_scratch(shard, entry.file_index, false, scratch)
+                Ok(self.decode_loaded_owned_tar_member_with_scratch(shard, entry.file_index, false, scratch))
             },
         )?;
+        let mut entry_outcomes = Vec::new();
+        let mut ready = Vec::with_capacity(entries.len());
+        for ((path, entry), decoded) in entries.into_iter().zip(decoded) {
+            match decoded {
+                Ok(member) => ready.push((path, entry, member)),
+                Err(error) => entry_outcomes.push(ArchiveEntryOutcome {
+                    archive_path: path,
+                    stage: ArchiveEntryStage::DecodeEntry,
+                    disposition: ArchiveEntryDisposition::FailedEntry,
+                    cause: error.to_string(),
+                    format_error: Some(error),
+                }),
+            }
+        }
+        let case_insensitive_paths = extraction_filesystem_is_case_insensitive(root)?;
+        let mut accepted = vec![false; ready.len()];
+        let mut selected_paths = BTreeMap::new();
+        for (index, candidate) in ready.iter().enumerate() {
+            match validate_next_owned_restore_member(&candidate.2, &selected_paths, options, case_insensitive_paths) {
+                Ok(key) => {
+                    selected_paths.insert(key, &candidate.2);
+                    accepted[index] = true;
+                }
+                Err(error @ (FormatError::UnsafeArchivePath | FormatError::UnsafeOverwrite)) => entry_outcomes.push(ArchiveEntryOutcome {
+                    archive_path: candidate.0.clone(),
+                    stage: ArchiveEntryStage::Destination,
+                    disposition: ArchiveEntryDisposition::Skipped,
+                    cause: error.to_string(),
+                    format_error: Some(error),
+                }),
+                Err(error) => return Err(error),
+            }
+        }
+        let mut unresolved_hardlinks = Vec::new();
+        for (index, candidate) in ready.iter().enumerate() {
+            if !accepted[index] || candidate.2.kind != TarEntryKind::Hardlink {
+                continue;
+            }
+            let target_path = candidate.2.link_target.as_deref().unwrap_or_default();
+            let target_key = crate::tar_model::restore_path_collision_key(target_path, case_insensitive_paths);
+            let target = selected_paths.get(&target_key).copied();
+            let target_matches = target.is_some_and(|target| {
+                target.kind == TarEntryKind::Regular
+                    && !target.reparse_placeholder
+                    && candidate
+                        .2
+                        .v45_metadata
+                        .as_ref()
+                        .zip(target.v45_metadata.as_ref())
+                        .is_some_and(|(alias, target)| alias.portable_mirror == target.portable_mirror)
+            });
+            if !target_matches {
+                unresolved_hardlinks.push((index, crate::tar_model::restore_path_collision_key(&candidate.2.path, case_insensitive_paths)));
+            }
+        }
+        for (index, key) in unresolved_hardlinks {
+            accepted[index] = false;
+            selected_paths.remove(&key);
+            let error = FormatError::InvalidArchive("hardlink target was not restorable");
+            entry_outcomes.push(ArchiveEntryOutcome {
+                archive_path: ready[index].0.clone(),
+                stage: ArchiveEntryStage::DecodeEntry,
+                disposition: ArchiveEntryDisposition::FailedEntry,
+                cause: error.to_string(),
+                format_error: Some(error),
+            });
+        }
+        drop(selected_paths);
+        let safe_entries = ready.into_iter().zip(accepted).filter_map(|(candidate, accepted)| accepted.then_some(candidate)).collect::<Vec<_>>();
+        if safe_entries.is_empty() {
+            let operation_outcome =
+                if entry_outcomes.is_empty() { crate::format::OperationOutcome::Complete } else { crate::format::OperationOutcome::Partial };
+            return Ok(ExtractedFilesReport { restored: Vec::new(), entry_outcomes, operation_outcome });
+        }
+        let ready = safe_entries;
         let cap = total_extraction_size_cap(self.options, self.observed_archive_bytes);
-        let regular_sizes = metadata
+        let regular_sizes = ready
             .iter()
-            .filter(|member| member.kind == TarEntryKind::Regular)
-            .map(|member| (member.path.clone(), member.logical_size))
+            .filter(|(_, _, member)| member.kind == TarEntryKind::Regular)
+            .map(|(_, _, member)| (member.path.clone(), member.logical_size))
             .collect::<BTreeMap<_, _>>();
-        let total_selected_size = metadata.iter().try_fold(0u64, |total, member| {
+        let total_selected_size = ready.iter().try_fold(0u64, |total, (_, _, member)| {
             let v45_metadata = member.v45_metadata.as_ref().ok_or(FormatError::InvalidArchive("revision-45 member metadata is missing"))?;
             let primary_size = if member.kind == TarEntryKind::Regular {
                 member.logical_size
@@ -2837,9 +2955,7 @@ impl OpenedArchive {
         if total_selected_size > cap {
             return Err(FormatError::ReaderUnsupported("total extraction size exceeds configured cap"));
         }
-        let case_insensitive_paths = extraction_filesystem_is_case_insensitive(root)?;
-        validate_owned_restore_plan(&metadata.iter().collect::<Vec<_>>(), options, case_insensitive_paths)?;
-        let mut planned = entries.into_iter().zip(metadata).map(|((path, entry), member)| (path, entry, member)).collect::<Vec<_>>();
+        let mut planned = ready;
         planned.sort_by(|left, right| restore_phase(&left.2).cmp(&restore_phase(&right.2)).then_with(|| left.2.path.cmp(&right.2.path)));
         let mut restored = Vec::with_capacity(planned.len());
         let mut phase_start = 0;
@@ -2850,61 +2966,93 @@ impl OpenedArchive {
                 phase_end += 1;
             }
             let phase_entries = &planned[phase_start..phase_end];
-            let phase_restored = if current_phase == 4 || phase_entries.len() <= 1 {
+            let phase_results: Vec<Result<Vec<MetadataDiagnostic>, FormatError>> = if current_phase == 4 || phase_entries.len() <= 1 {
                 let mut scratch = PayloadReadScratch::new(self)?;
                 phase_entries
                     .iter()
-                    .map(|(path, entry, _)| {
+                    .map(|(_, entry, _)| {
                         let shard = &shards[entry.shard_index];
-                        let diagnostics = self.stream_loaded_file_to_path(shard, entry.file_index, root, options, &mut scratch)?;
-                        Ok((path.clone(), diagnostics))
+                        Ok(self.stream_loaded_file_to_path(shard, entry.file_index, root, options, &mut scratch))
                     })
                     .collect::<Result<Vec<_>, FormatError>>()?
             } else {
-                // A shared latch: once one worker hits a real failure, siblings that haven't
-                // started yet bail out immediately with that same error instead of writing
-                // more files, bounding the partial output left on disk without adding any
-                // synchronization cost to the (overwhelmingly common) success path.
-                let failure = OnceLock::<FormatError>::new();
                 parallel_map_ref_with_state(
                     phase_entries,
                     jobs,
                     || PayloadReadScratch::new(self),
-                    |scratch, (path, entry, _)| {
-                        if let Some(error) = failure.get() {
-                            return Err(*error);
-                        }
+                    |scratch, (_, entry, _)| {
                         let shard = &shards[entry.shard_index];
-                        self.stream_loaded_file_to_path(shard, entry.file_index, root, options, scratch)
-                            .map(|diagnostics| (path.clone(), diagnostics))
-                            .inspect_err(|&error| {
-                                let _ = failure.set(error);
-                            })
+                        Ok(self.stream_loaded_file_to_path(shard, entry.file_index, root, options, scratch))
                     },
                 )?
             };
-            restored.extend(phase_restored);
+            for ((path, _, _), result) in phase_entries.iter().zip(phase_results) {
+                match result {
+                    Ok(diagnostics) => restored.push((path.clone(), diagnostics)),
+                    Err(error @ FormatError::FilesystemExtractionFailed(_)) => return Err(error),
+                    Err(error) => {
+                        let destination_refusal = matches!(error, FormatError::UnsafeArchivePath | FormatError::UnsafeOverwrite);
+                        entry_outcomes.push(ArchiveEntryOutcome {
+                            archive_path: path.clone(),
+                            stage: if destination_refusal { ArchiveEntryStage::Destination } else { ArchiveEntryStage::RestoreMetadata },
+                            disposition: if destination_refusal { ArchiveEntryDisposition::Skipped } else { ArchiveEntryDisposition::FailedEntry },
+                            cause: error.to_string(),
+                            format_error: Some(error),
+                        })
+                    }
+                }
+            }
             phase_start = phase_end;
         }
         #[cfg(windows)]
         if options.restore_policy == crate::entry_metadata::RestorePolicy::System && options.system_authorized {
-            // Directory security is restored last so children can be created
-            // safely. Applying an inherited DACL can update descendant
-            // security and ChangeTime, so replay exact descendant metadata
-            // only after every selected directory has reached its final state.
-            for ((_, _, member), (_, diagnostics)) in planned.iter().zip(restored.iter_mut()) {
+            let mut diagnostics_by_path = restored.drain(..).collect::<BTreeMap<_, _>>();
+            for (_, _, member) in &planned {
+                let Some(diagnostics) = diagnostics_by_path.get_mut(&member.path) else { continue };
                 if !matches!(member.kind, TarEntryKind::Regular | TarEntryKind::Symlink) {
                     continue;
                 }
                 let metadata = member.v45_metadata.as_ref().ok_or(FormatError::InvalidArchive("revision-45 member metadata is missing"))?;
                 replay_windows_descendant_metadata(root, &member.path, member.kind, metadata, options, diagnostics)?;
             }
+            restored = planned
+                .iter()
+                .filter_map(|(_, _, member)| diagnostics_by_path.remove(&member.path).map(|diagnostics| (member.path.clone(), diagnostics)))
+                .collect();
         }
         #[cfg(target_os = "macos")]
         if options.restore_policy != crate::entry_metadata::RestorePolicy::Content {
-            restore_macos_clone_groups(root, &planned, &mut restored);
+            let restored_by_path = restored.iter().map(|(path, diagnostics)| (path.as_str(), diagnostics.clone())).collect::<BTreeMap<_, _>>();
+            let successful_plan = planned.iter().filter(|(path, _, _)| restored_by_path.contains_key(path.as_str())).cloned().collect::<Vec<_>>();
+            let mut successful_restored = successful_plan
+                .iter()
+                .filter_map(|(path, _entry, _member)| restored_by_path.get(path.as_str()).map(|diagnostics| (path.clone(), diagnostics.clone())))
+                .collect::<Vec<_>>();
+            restore_macos_clone_groups(root, &successful_plan, &mut successful_restored);
+            restored = successful_restored;
         }
-        Ok(restored)
+        for (path, diagnostics) in &restored {
+            let degraded = diagnostics
+                .iter()
+                .filter(|diagnostic| {
+                    !(diagnostic.operation == crate::tar_model::MetadataOperation::Plan
+                        && diagnostic.status == crate::tar_model::MetadataDiagnosticStatus::Skipped)
+                        && diagnostic.status != crate::tar_model::MetadataDiagnosticStatus::Materialized
+                })
+                .map(|diagnostic| diagnostic.message.as_str())
+                .collect::<Vec<_>>();
+            if !degraded.is_empty() {
+                entry_outcomes.push(ArchiveEntryOutcome {
+                    archive_path: path.clone(),
+                    stage: ArchiveEntryStage::RestoreMetadata,
+                    disposition: ArchiveEntryDisposition::RestoredWithDegradation,
+                    cause: degraded.join("; "),
+                    format_error: None,
+                });
+            }
+        }
+        let operation_outcome = if entry_outcomes.is_empty() { crate::format::OperationOutcome::Complete } else { crate::format::OperationOutcome::Partial };
+        Ok(ExtractedFilesReport { restored, entry_outcomes, operation_outcome })
     }
 
     fn auxiliary_is_restored(class: crate::entry_metadata::RestoreClass, options: SafeExtractionOptions) -> bool {

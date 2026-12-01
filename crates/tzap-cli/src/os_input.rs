@@ -262,21 +262,6 @@ pub(crate) fn input_identity(metadata: &fs::Metadata) -> io::Result<InputIdentit
     })
 }
 
-pub(crate) fn validate_opened_input_identity(file: &File, expected: InputIdentity) -> io::Result<()> {
-    let actual_metadata = file.metadata()?;
-    let actual = input_identity(&actual_metadata)?;
-    #[cfg(windows)]
-    let actual = {
-        let mut actual = actual;
-        augment_windows_input_identity(&mut actual, file)?;
-        actual
-    };
-    if !input_identity_matches_after_read(expected, actual) {
-        return Err(io::Error::other("input changed after scan"));
-    }
-    Ok(())
-}
-
 pub(crate) fn input_identity_matches_after_read(expected: InputIdentity, actual: InputIdentity) -> bool {
     #[cfg(windows)]
     {
@@ -315,67 +300,14 @@ pub(crate) fn augment_windows_input_identity(identity: &mut InputIdentity, file:
 
 pub(crate) struct IdentityCheckedInputReader {
     pub(crate) file: File,
-    pub(crate) expected: InputIdentity,
     pub(crate) remaining: u64,
-    pub(crate) validated: bool,
-    /// The archive path, so a note can name what the person recognises.
-    pub(crate) path: String,
 }
 
 pub(crate) struct SparseExtentInputReader<'a> {
     pub(crate) file: File,
-    pub(crate) expected: InputIdentity,
     pub(crate) expected_extents: &'a [SparseExtent],
     pub(crate) extent_index: usize,
     pub(crate) extent_remaining: u64,
-    pub(crate) validated: bool,
-    /// The archive path, so a note can name what the person recognises.
-    pub(crate) path: String,
-}
-
-impl SparseExtentInputReader<'_> {
-    /// Total bytes this member promised: the allocated extents, not the logical
-    /// size. That sum is already in the member header, so it is what must be
-    /// delivered however the file behaves from here.
-    fn promised(&self) -> u64 {
-        self.expected_extents.iter().map(|extent| extent.length).sum()
-    }
-
-    /// Bytes still owed once the current extent and every later one are counted.
-    fn still_owed(&self) -> u64 {
-        self.extent_remaining + self.expected_extents.iter().skip(self.extent_index + 1).map(|extent| extent.length).sum::<u64>()
-    }
-
-    /// Note that this member's bytes are as of the moment archiving started.
-    ///
-    /// The sparse path reaches this for the same reasons the dense one does -- a
-    /// live file shortened or rewritten underneath the read -- and owes the same
-    /// answer. Failing the whole archive here while the dense path pads and
-    /// reports made the outcome depend on whether the file happened to have
-    /// holes, which is not something the person chose.
-    fn note_changed(&mut self, padded: u64) {
-        if self.validated {
-            return;
-        }
-        self.validated = true;
-        record_input_changed_during_read(&self.path, self.promised(), padded);
-    }
-
-    fn validate_finished(&mut self) {
-        if self.validated {
-            return;
-        }
-        if validate_opened_input_identity(&self.file, self.expected).is_err() {
-            self.note_changed(0);
-            return;
-        }
-        #[cfg(windows)]
-        if query_windows_allocated_ranges(&self.file, self.expected.len).is_ok_and(|ranges| ranges != self.expected_extents) {
-            self.note_changed(0);
-            return;
-        }
-        self.validated = true;
-    }
 }
 
 impl Read for SparseExtentInputReader<'_> {
@@ -388,32 +320,15 @@ impl Read for SparseExtentInputReader<'_> {
             if self.extent_remaining == 0 {
                 let (offset, length) = match self.expected_extents.get(self.extent_index) {
                     Some(extent) => (extent.offset, extent.length),
-                    None => {
-                        self.validate_finished();
-                        break;
-                    }
+                    None => break,
                 };
-                // Count the extent as owed before attempting the seek, so a seek
-                // failure reports this extent's bytes as well as every later one.
                 self.extent_remaining = length;
-                if self.file.seek(SeekFrom::Start(offset)).is_err() {
-                    let shortfall = self.still_owed();
-                    return Ok(self.pad_remaining(out, written, shortfall));
-                }
+                self.file.seek(SeekFrom::Start(offset))?;
             }
             let count = (out.len() - written).min(usize::try_from(self.extent_remaining).unwrap_or(usize::MAX));
             let read = self.file.read(&mut out[written..written + count])?;
             if read == 0 {
-                // The file was shortened or rewritten mid-archive. The member's
-                // stored length is already promised in its header, so fill the
-                // rest with zeros exactly as the dense path does -- a short
-                // member would leave every later member unreadable.
-                //
-                // The shortfall is everything still owed across this extent and
-                // all later ones, not just this chunk: the file is at EOF and no
-                // further extent can produce bytes either.
-                let shortfall = self.still_owed();
-                return Ok(self.pad_remaining(out, written, shortfall));
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "sparse source ended before its declared extent bytes"));
             }
             written += read;
             self.extent_remaining -= read as u64;
@@ -421,98 +336,21 @@ impl Read for SparseExtentInputReader<'_> {
                 self.extent_index += 1;
             }
         }
-        if self.extent_index == self.expected_extents.len() && self.extent_remaining == 0 {
-            self.validate_finished();
-        }
         Ok(written)
-    }
-}
-
-impl SparseExtentInputReader<'_> {
-    /// Zero-fill the rest of this buffer and account for the whole shortfall.
-    ///
-    /// Advances past every remaining extent so subsequent reads keep supplying
-    /// zeros until the promised length is met, then stop.
-    fn pad_remaining(&mut self, out: &mut [u8], written: usize, shortfall: u64) -> usize {
-        let fill = out.len() - written;
-        let fill = usize::try_from(shortfall).unwrap_or(usize::MAX).min(fill);
-        out[written..written + fill].fill(0);
-        let consumed = fill as u64;
-        // Walk the extent cursor forward by what was just emitted, so the next
-        // call resumes owing exactly the remainder.
-        let mut left = consumed;
-        while left > 0 {
-            if self.extent_remaining == 0 {
-                match self.expected_extents.get(self.extent_index) {
-                    Some(extent) => self.extent_remaining = extent.length,
-                    None => break,
-                }
-            }
-            let step = left.min(self.extent_remaining);
-            self.extent_remaining -= step;
-            left -= step;
-            if self.extent_remaining == 0 {
-                self.extent_index += 1;
-            }
-        }
-        self.note_changed(shortfall);
-        written + fill
-    }
-}
-
-impl IdentityCheckedInputReader {
-    /// Note that this member's bytes are as of the moment archiving started.
-    ///
-    /// A file being appended to or truncated while it is archived is ordinary on
-    /// a live system -- a log rotating, a database checkpointing, a build still
-    /// running -- so the archive is completed and the person is told, rather than
-    /// the whole run being refused over a file they do not control. The size was
-    /// promised in the member header before its bytes were written, so honouring
-    /// that promise exactly is also the only way to keep the archive readable.
-    fn note_changed(&mut self, padded: u64) {
-        if self.validated {
-            return;
-        }
-        self.validated = true;
-        record_input_changed_during_read(&self.path, self.expected.len, padded);
     }
 }
 
 impl Read for IdentityCheckedInputReader {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         if self.remaining == 0 {
-            if !self.validated && validate_opened_input_identity(&self.file, self.expected).is_err() {
-                self.note_changed(0);
-            }
-            self.validated = true;
             return Ok(0);
         }
         let max_read = out.len().min(usize::try_from(self.remaining).unwrap_or(usize::MAX));
         let count = self.file.read(&mut out[..max_read])?;
         if count == 0 {
-            // The file was shortened mid-archive. Fill the rest of the promised
-            // length with zeros: a short member would leave every later member
-            // unreadable. GNU tar and libarchive both pad here.
-            //
-            // The shortfall is everything still owed, not this one chunk. The file
-            // is at EOF and the member's length is already promised, so every byte
-            // left will be a zero. Reporting the chunk instead inverted the whole
-            // message: a 300 MB file truncated to 1 MB said "kept the 299.9 MB
-            // still there and filled the remaining 8.0 KB with zeros" when 276 MB
-            // of the member had in fact become zeros.
-            let shortfall = self.remaining;
-            out[..max_read].fill(0);
-            self.remaining -= max_read as u64;
-            self.note_changed(shortfall);
-            return Ok(max_read);
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "source ended before its declared size"));
         }
         self.remaining -= count as u64;
-        if self.remaining == 0 {
-            if validate_opened_input_identity(&self.file, self.expected).is_err() {
-                self.note_changed(0);
-            }
-            self.validated = true;
-        }
         Ok(count)
     }
 }
@@ -523,35 +361,6 @@ impl Read for IdentityCheckedInputReader {
 /// is handed to the writer as a `dyn Read` with no channel back, and one archive
 /// run is one process.
 static CHANGED_DURING_READ: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-
-fn record_input_changed_during_read(path: &str, declared: u64, padded: u64) {
-    // Substituted bytes are content this archive does not hold. That is the same
-    // thing `note_input_vanished_before_read` reports, and it has to reach the
-    // exit code the same way -- a backup that silently stored 276 MB of zeros in
-    // place of real data must not report success. A file that merely changed
-    // underneath the read is still a complete member and stays a note.
-    if padded > 0 {
-        mark_archive_incomplete();
-    }
-    let note = if padded > 0 {
-        let kept = declared.saturating_sub(padded);
-        format!(
-            "{path} was shortened while being archived; kept the {} still there and filled the remaining {} with zeros",
-            tzap_core::entry_metadata::human_bytes(kept),
-            tzap_core::entry_metadata::human_bytes(padded)
-        )
-    } else {
-        format!(
-            "{path} was still being written while being archived; stored the {} it had when archiving started",
-            tzap_core::entry_metadata::human_bytes(declared)
-        )
-    };
-    if let Ok(mut notes) = CHANGED_DURING_READ.lock() {
-        if !notes.contains(&note) {
-            notes.push(note);
-        }
-    }
-}
 
 /// One input this run left out, and whether leaving it out took more with it.
 pub(crate) struct SkippedInput {
@@ -583,6 +392,16 @@ pub(crate) fn note_input_skipped(path: &Path, reason: &str, took_contents: bool)
             notes.push(SkippedInput { note, took_contents });
         }
     }
+}
+
+pub(crate) fn note_archive_entry_skipped(path: &str, stage: &str, reason: &str) {
+    let note = format!("skipped {path} during {stage}: {reason}");
+    if let Ok(mut notes) = SKIPPED_INPUTS.lock() {
+        if !notes.iter().any(|existing| existing.note == note) {
+            notes.push(SkippedInput { note, took_contents: false });
+        }
+    }
+    mark_archive_incomplete();
 }
 
 /// Whether `path` is a directory, for the skip notes.
@@ -631,19 +450,6 @@ pub(crate) fn skipped_input_count() -> usize {
 /// Distinct from a file that merely changed: nothing of it could be read at all,
 /// so the member is entirely zeros. Worth its own wording -- "stored as zeros"
 /// is a materially different thing to be told than "shortened".
-pub(crate) fn note_input_vanished_before_read(path: &str, declared: u64, error: &io::Error) {
-    let note = format!(
-        "{path} could not be read when its contents were archived ({error}); stored {} of zeros in its place",
-        tzap_core::entry_metadata::human_bytes(declared)
-    );
-    if let Ok(mut notes) = CHANGED_DURING_READ.lock() {
-        if !notes.contains(&note) {
-            notes.push(note);
-        }
-    }
-    mark_archive_incomplete();
-}
-
 /// Directories archived without their platform-native metadata.
 ///
 /// Kept apart from `CHANGED_DURING_READ` because these are recorded during the
@@ -653,6 +459,45 @@ pub(crate) fn note_input_vanished_before_read(path: &str, declared: u64, error: 
 /// while the scan runs, so a mark taken before an input still describes the same
 /// buffer when that input is abandoned.
 static DEGRADED_DIRECTORIES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+static DEGRADED_OPTIONAL_METADATA: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+pub(crate) fn note_optional_metadata_degraded(path: &Path, reason: &str) {
+    let note = format!("{}: optional native metadata was omitted; archived available portable metadata ({reason})", path.display());
+    if let Ok(mut notes) = DEGRADED_OPTIONAL_METADATA.lock() {
+        if !notes.contains(&note) {
+            notes.push(note);
+        }
+    }
+}
+
+pub(crate) fn note_archive_entry_metadata_degraded(path: &str, reason: &str) {
+    let note = format!("{path}: {reason}");
+    if let Ok(mut notes) = DEGRADED_OPTIONAL_METADATA.lock() {
+        if !notes.contains(&note) {
+            notes.push(note);
+        }
+    }
+}
+
+pub(crate) fn take_degraded_optional_metadata() -> Vec<String> {
+    DEGRADED_OPTIONAL_METADATA.lock().map(|mut notes| std::mem::take(&mut *notes)).unwrap_or_default()
+}
+
+static INCOMPLETE_DIRECTORY_SCANS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+pub(crate) fn note_directory_scan_incomplete(path: &Path, reason: &str) {
+    let note = format!("could not fully enumerate {}: {reason}; entries already discovered were retained", path.display());
+    if let Ok(mut notes) = INCOMPLETE_DIRECTORY_SCANS.lock() {
+        if !notes.contains(&note) {
+            notes.push(note);
+        }
+    }
+    mark_archive_incomplete();
+}
+
+pub(crate) fn take_incomplete_directory_scans() -> Vec<String> {
+    INCOMPLETE_DIRECTORY_SCANS.lock().map(|mut notes| std::mem::take(&mut *notes)).unwrap_or_default()
+}
 
 /// Note a directory archived without its platform-native metadata.
 ///
@@ -702,32 +547,9 @@ pub(crate) fn take_degraded_directories() -> Vec<String> {
 }
 
 /// Note a regular input that moved between the scan and the read of its bytes.
-/// Open a regular input for archiving, denying writers while it is read.
-///
-/// This is 7-Zip's default (`CArchiveUpdateCallback::GetStream2` opens with
-/// `ShareForWrite = false`; `-ssw` opts back in). Windows share modes make the
-/// race preventable rather than something to detect and paper over, which is
-/// why it is the first thing to reach for there.
-///
-/// POSIX has no equivalent -- its locks are advisory -- so on those hosts this
-/// is an ordinary open and the reader's clamp-and-pad still carries the load.
+/// Open a regular input for archiving.
 pub(crate) fn open_input_for_archiving(path: &Path) -> io::Result<File> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt as _;
-        // FILE_SHARE_READ only: another reader is fine, a writer is not. Rust's
-        // `File::open` would also permit FILE_SHARE_WRITE and FILE_SHARE_DELETE.
-        const FILE_SHARE_READ: u32 = 0x0000_0001;
-        fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(path)
-    }
-    #[cfg(not(windows))]
-    {
-        File::open(path)
-    }
-}
-
-pub(crate) fn note_input_changed_before_read(path: &str, declared: u64) {
-    record_input_changed_during_read(path, declared, 0);
+    File::open(path)
 }
 
 /// Note a hardlink alias stored as a full copy instead of a link.
@@ -824,7 +646,20 @@ pub(crate) fn portable_input_metadata_expecting(identity: InputIdentity, input: 
     // reparse handling layered on top, and the scan identity it captures against.
     let metadata = fs::symlink_metadata(input)?;
     let (created, accessed) = portable_optional_times(&metadata);
-    let captured = capture_native_file_metadata_expecting(input, identity, expectation)?;
+    // Native metadata is optional. If the platform layer cannot be read, keep
+    // the content and portable stat fields instead of making capture a gate on
+    // whether the file can be archived.
+    let captured = match capture_native_file_metadata_expecting(input, identity, expectation) {
+        Ok(captured) => captured,
+        Err(error) => {
+            note_optional_metadata_degraded(input, &format!("{error:#}"));
+            CapturedNativeMetadata {
+                native: NativeFileMetadata::default(),
+                #[cfg(target_os = "macos")]
+                macos_identity: None,
+            }
+        }
+    };
     Ok(CapturedInputMetadata {
         metadata: tzap_core::portable_capture::assemble_portable_file_metadata(
             captured.native,
@@ -899,9 +734,21 @@ pub(crate) fn observe_with_capture_retry<T>(mut observe: impl FnMut() -> Result<
 pub(crate) fn portable_symlink_metadata(identity: InputIdentity, _input: &Path) -> Result<CapturedInputMetadata> {
     // A symlink carries no creation or access time of its own worth recording.
     #[cfg(target_os = "linux")]
-    let captured = CapturedNativeMetadata { native: capture_linux_symlink_metadata(_input, identity)? };
+    let captured = match capture_linux_symlink_metadata(_input, identity) {
+        Ok(native) => CapturedNativeMetadata { native },
+        Err(error) => {
+            note_optional_metadata_degraded(_input, &format!("{error:#}"));
+            CapturedNativeMetadata { native: NativeFileMetadata::default() }
+        }
+    };
     #[cfg(target_os = "macos")]
-    let captured = capture_macos_symlink_metadata(_input, identity)?;
+    let captured = match capture_macos_symlink_metadata(_input, identity) {
+        Ok(captured) => captured,
+        Err(error) => {
+            note_optional_metadata_degraded(_input, &format!("{error:#}"));
+            CapturedNativeMetadata { native: NativeFileMetadata::default(), macos_identity: None }
+        }
+    };
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let captured = CapturedNativeMetadata { native: NativeFileMetadata::default() };
     Ok(CapturedInputMetadata {

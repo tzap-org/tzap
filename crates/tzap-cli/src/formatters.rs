@@ -413,6 +413,8 @@ pub(crate) fn classify_error(err: &anyhow::Error) -> Diagnostic {
         if let Some(write_error) = cause.downcast_ref::<ArchiveWriteError>() {
             return match write_error {
                 ArchiveWriteError::Format(format) => classify_format_error(format),
+                ArchiveWriteError::SourceFailure { source, .. } => classify_io_error(source),
+                ArchiveWriteError::Cancelled => Diagnostic { label: "cancelled", exit_code: EXIT_IO, action: "cancelled" },
                 ArchiveWriteError::Io(io_error) => classify_io_error(io_error),
             };
         }

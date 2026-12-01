@@ -1359,7 +1359,7 @@ fn cli_create_with_global_quiet_suppresses_success_summary() {
 }
 
 #[test]
-fn cli_create_missing_input_returns_io_error_code() {
+fn cli_create_missing_input_writes_empty_archive_with_partial_status() {
     let temp = tempdir().unwrap();
     let keyfile = temp.path().join("key.hex");
     let input = temp.path().join("missing.txt");
@@ -1371,12 +1371,14 @@ fn cli_create_missing_input_returns_io_error_code() {
         .unwrap()
         .args(["create", "--keyfile", keyfile.to_str().unwrap(), "-o", output.to_str().unwrap(), input.to_str().unwrap()])
         .assert()
-        .code(3)
-        .stderr(predicate::str::contains("io-error"));
+        .code(4)
+        .stderr(predicate::str::contains("warning: skipped"));
+    assert!(output.exists(), "all skipped inputs still produce a valid empty archive");
+    Command::cargo_bin("tzap").unwrap().args(["verify", "--keyfile", keyfile.to_str().unwrap(), output.to_str().unwrap()]).assert().success();
 }
 
 #[test]
-fn cli_create_with_global_quiet_still_emits_io_errors_to_stderr() {
+fn cli_create_with_global_quiet_still_emits_partial_warnings_to_stderr() {
     let temp = tempdir().unwrap();
     let keyfile = temp.path().join("key.hex");
     let missing = temp.path().join("missing.txt");
@@ -1388,8 +1390,8 @@ fn cli_create_with_global_quiet_still_emits_io_errors_to_stderr() {
         .unwrap()
         .args(["create", "--quiet", "--keyfile", keyfile.to_str().unwrap(), "-o", output.to_str().unwrap(), missing.to_str().unwrap()])
         .assert()
-        .code(3)
-        .stderr(predicate::str::contains("io-error"));
+        .code(4)
+        .stderr(predicate::str::contains("warning: skipped"));
 }
 
 #[test]
@@ -2435,9 +2437,8 @@ fn cli_create_completes_when_an_input_disappears_before_its_bytes_are_read() {
         Command::cargo_bin("tzap").unwrap().args(["create", "--no-encryption", "-o", archive.to_str().unwrap(), source.to_str().unwrap()]).output().unwrap();
     let _ = remover.join();
 
-    // Either outcome is acceptable and both must leave a usable archive: the
-    // file may vanish before the scan sees it (skipped) or after (zero-filled).
-    // What must never happen is no archive at all.
+    // The file may vanish before the scan sees it or fail during its source
+    // read. Either way the independent files must remain in a usable archive.
     assert!(archive.exists(), "the archive must be written whichever way the race went: {}", String::from_utf8_lossy(&output.stderr));
     Command::cargo_bin("tzap").unwrap().args(["verify", archive.to_str().unwrap()]).assert().success();
 
@@ -2507,13 +2508,7 @@ fn cli_create_says_a_skipped_directory_took_its_contents_with_it() {
     assert!(!listed.contains("inner-"), "nothing under the skipped directory may be claimed: {listed}");
 }
 
-/// `--dry-run` must rehearse the real run's bad news, not only its good news.
-///
-/// The scan runs before the dry-run summary is printed, so by then the run knows
-/// exactly what it would skip. It reported only the inputs that survived and
-/// exited 0: the same tree that made `create` exit 4 with a named skip made
-/// `create --dry-run` print a clean summary. A pre-flight check that cannot fail
-/// for the reason the real run fails is worse than none.
+/// `--dry-run` keeps readable content when only optional metadata is unavailable.
 #[cfg(unix)]
 #[test]
 fn cli_create_dry_run_reports_the_inputs_the_real_run_would_skip() {
@@ -2539,8 +2534,8 @@ fn cli_create_dry_run_reports_the_inputs_the_real_run_would_skip() {
     let stderr = String::from_utf8_lossy(&output.stderr);
 
     assert!(stderr.contains("create dry-run summary:"), "{stderr}");
-    assert!(stderr.contains("inputs skipped: 1"), "the dry run must count what it would skip: {stderr}");
-    assert!(stderr.contains("locked.txt"), "the dry run must name what it would skip: {stderr}");
+    assert!(stderr.contains("inputs skipped: 0"), "metadata degradation must not count as a skipped input: {stderr}");
+    assert!(stderr.contains("optional native metadata was omitted"), "the degradation must be named: {stderr}");
     assert_eq!(output.status.code(), Some(4), "the dry run must exit as the real run would: {stderr}");
     assert!(!archive.exists(), "a dry run must still write nothing");
 }

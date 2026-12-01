@@ -108,12 +108,25 @@ where
     S: RegularFileSource,
     O: ArchiveWriteSink,
 {
-    write_ordered_parallel_stream_archive_to_sink(master_key, options, kdf_params, root_auth, authenticator, key_wrap_records, sink, progress, |writer| {
-        writer.reserve_member_capacity(files.len());
-        for file in files {
-            writer.write_regular_member_from_source(file)?;
-        }
-        Ok(())
+    let mut authenticator = authenticator;
+    write_archive_with_source_recovery(files, sink, progress, |attempt_files, sink| {
+        write_ordered_parallel_stream_archive_to_sink(
+            master_key,
+            options,
+            kdf_params,
+            root_auth,
+            authenticator.as_deref_mut(),
+            key_wrap_records,
+            sink,
+            progress,
+            |writer| {
+                writer.reserve_member_capacity(attempt_files.len());
+                for file in attempt_files {
+                    writer.write_regular_member_from_source(file)?;
+                }
+                Ok(())
+            },
+        )
     })
 }
 
@@ -314,7 +327,7 @@ impl<O: ArchiveWriteSink> OrderedParallelArchiveWriter<'_, O> {
         self.ordered.tar_members.reserve(additional);
     }
 
-    pub(crate) fn write_regular_member_from_reader(&mut self, member: StreamingRegularMember, payload: &mut dyn Read) -> Result<(), ArchiveWriteError> {
+    pub(crate) fn write_regular_member_from_reader(&mut self, mut member: StreamingRegularMember, payload: &mut dyn Read) -> Result<(), ArchiveWriteError> {
         let path = &member.archive_path;
         validate_file_path_bytes(path, self.options.max_path_length)?;
         if member.entry_kind != SourceEntryKind::Regular && member.file_data_size != 0 {
@@ -322,7 +335,7 @@ impl<O: ArchiveWriteSink> OrderedParallelArchiveWriter<'_, O> {
         }
         let source_payload_size =
             member.sparse_extents.as_deref().map(|extents| sparse_extent_bytes(extents, member.file_data_size)).transpose()?.unwrap_or(member.file_data_size);
-        let prefix = build_primary_member_prefix(
+        let layout = build_primary_member_layout(
             path,
             member.entry_kind,
             member.link_target.as_deref(),
@@ -332,6 +345,9 @@ impl<O: ArchiveWriteSink> OrderedParallelArchiveWriter<'_, O> {
             member.mtime,
             &member.portable_metadata,
         )?;
+        member.file_entry_flags = layout.file_entry_flags;
+        member.metadata_omissions = layout.metadata_omissions.clone();
+        let prefix = primary_member_layout_prefix(&layout, &member.portable_metadata)?;
         let member_group_size =
             checked_u64_add(prefix.len() as u64, checked_u64_add(source_payload_size, padding_to_512_u64(source_payload_size), "tar member")?, "tar member")?;
         let mut reader = StreamingMemberReader::new(Box::new(payload), prefix, source_payload_size);
@@ -348,6 +364,8 @@ impl<O: ArchiveWriteSink> OrderedParallelArchiveWriter<'_, O> {
             mode: source.mode(),
             mtime: source.mtime(),
             portable_metadata: source.portable_metadata(),
+            file_entry_flags: 0,
+            metadata_omissions: Vec::new(),
         };
         if member.entry_kind != SourceEntryKind::Regular && member.file_data_size != 0 {
             return Err(FormatError::WriterInvariant("non-regular source has non-zero file data size").into());
@@ -364,7 +382,12 @@ impl<O: ArchiveWriteSink> OrderedParallelArchiveWriter<'_, O> {
             member.mtime,
             &member.portable_metadata,
         )?;
+        let file_entry_flags = layout.file_entry_flags;
+        let metadata_omissions = layout.metadata_omissions.clone();
         let member_group_size = primary_member_layout_size(&layout, source_payload_size)?;
+        let mut member = member;
+        member.file_entry_flags = file_entry_flags;
+        member.metadata_omissions = metadata_omissions;
         let mut reader = StreamingMemberReader::from_source(source, &member.portable_metadata, layout, source_payload_size)?;
         self.write_prebuilt_member(member, &mut reader, member_group_size)
     }
@@ -388,6 +411,8 @@ impl<O: ArchiveWriteSink> OrderedParallelArchiveWriter<'_, O> {
             mode: member.mode,
             mtime: member.mtime,
             portable_metadata: member.portable_metadata,
+            file_entry_flags: member.file_entry_flags,
+            metadata_omissions: member.metadata_omissions,
         });
         let mut member_offset = 0u64;
         while member_offset < member_group_size {
@@ -399,9 +424,17 @@ impl<O: ArchiveWriteSink> OrderedParallelArchiveWriter<'_, O> {
             // does: on an archive with many small chunks that memset is comparable in
             // size to the whole archive.
             let mut plaintext = Vec::with_capacity(read_len_usize);
-            reader.by_ref().take(read_len).read_to_end(&mut plaintext).map_err(ArchiveWriteError::Io)?;
+            reader
+                .by_ref()
+                .take(read_len)
+                .read_to_end(&mut plaintext)
+                .map_err(|error| ArchiveWriteError::source_read(&String::from_utf8_lossy(&self.ordered.tar_members[member_index].path), error, true))?;
             if plaintext.len() != read_len_usize {
-                return Err(ArchiveWriteError::Io(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "member source ended before its declared size")));
+                return Err(ArchiveWriteError::source_read(
+                    &String::from_utf8_lossy(&self.ordered.tar_members[member_index].path),
+                    std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "member source ended before its declared size"),
+                    true,
+                ));
             }
             self.ordered.hasher.update(&plaintext);
             let frame_index = self.ordered.next_frame_job_index;

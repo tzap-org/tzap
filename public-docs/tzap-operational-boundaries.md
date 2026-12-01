@@ -659,22 +659,28 @@ tzap list --keyfile project.key project.tzap
 ## Inputs `create` leaves out of an archive it still writes
 
 `create` does not refuse a whole archive because one input could not be read.
-An input discovered while walking a directory is reported and passed over, the
-archive is written from everything else, and the run exits `4`
+An input discovered while walking a directory or named directly on the command
+line is reported and passed over, the archive is written from everything else,
+and the run exits `4`
 (`incomplete-archive`) so a caller can tell that outcome from both plain success
 and a failed run. GNU tar draws the same distinction with its exit `2`.
 
-An input **named on the command line** is not passed over: a typo or a missing
-path fails the run rather than quietly producing an archive missing the thing
-that was asked for.
+If directory enumeration fails after some children were discovered, those
+children remain in the archive and TZAP reports that the directory scan was
+incomplete. It does not claim that undiscovered children were individually
+skipped. If every named input is skipped, TZAP can still write a valid empty
+archive and returns `4`.
 
 Three things end up in this category:
 
 | Condition | Reported as | In the archive |
 | --- | --- | --- |
-| The input could not be opened, enumerated, or have its metadata captured | `warning: skipped <path>: <reason>` | absent |
+| The input cannot be identified, opened, or read | `warning: skipped <path>: <reason>` | absent |
+| Optional native metadata cannot be captured | `warning: <path>: optional native metadata was omitted; archived available portable metadata …` | present, with available portable metadata |
+| A named path is missing or unreadable | `warning: skipped <path>: <reason>`; other inputs are still processed | absent |
+| Directory enumeration stops after discovering some entries | `warning: could not fully enumerate <path>: <reason>; entries already discovered were retained` | directory and discovered entries remain |
 | The input's name is not valid UTF-8, which a revision-45 member path must be | `warning: skipped <path>: file name is not valid UTF-8 …` | absent |
-| The input vanished or shrank between the scan and the read of its bytes | `note: <path> … stored <size> of zeros in its place` / `… was shortened while being archived` | present, at its promised length, with the missing bytes as zeros |
+| A source cannot be opened or ends before its declared bytes are read | `warning: skipped <archive-path> during source-open/source-read: <reason>` | that member is omitted; independent entries remain |
 
 ```sh
 $ tzap create --no-encryption -o tree.tzap ./tree
@@ -708,14 +714,11 @@ $ echo $?
 4
 ```
 
-**Sparse files are covered by the same promise.** A file the host reports as
-sparse — automatic on Linux through `SEEK_HOLE`, and on Windows through the
-allocated-range query — is read extent by extent rather than straight through,
-and a shortened one is zero-filled across every extent still owed, exactly as a
-dense file is. This was not always true: the sparse path used to fail the whole
-run, so whether a live backup survived depended on whether the file happened to
-have holes. A VM disk image or a database with a punched hole is precisely the
-kind of file that is both sparse and being written to.
+**Sparse files use the same source-failure behavior.** A file the host reports as
+sparse — through `SEEK_HOLE` on Linux or allocated-range queries on Windows — is
+read extent by extent. If an extent cannot be read, TZAP omits that member and
+replans the archive around independent entries. It never fills missing source
+bytes with zeros.
 
 **Two names for one inode may be stored twice.** If the shared inode changes
 between the two points in the scan that see it, the pair cannot be grouped from a
@@ -723,16 +726,16 @@ settled observation. The entry is then stored in full rather than as a hardlink
 alias — larger, always correct — and reported with a `note:`. The restored tree
 has two independent files where the source had two names for one.
 
-**A degraded directory is not a skipped one.** A directory whose own extended
-metadata cannot be read — because it is changing while it is scanned — is
-archived with portable metadata, along with everything inside it, and says so
-with a `note:` rather than a `warning:`. That is not an incomplete archive and
-does not change the exit code: mode, ownership and times are intact, and only
-the native layer (xattrs, ACL, flags) is missing.
+**Metadata degradation keeps readable content.** If optional native metadata
+cannot be captured, TZAP keeps the entry with the portable fields it could
+obtain and writes a `warning:` naming the omitted layer. The archive remains
+usable and exits `4` (`incomplete-archive`) so callers can distinguish
+degradation from a complete capture. This applies to files, directories, and
+symlinks; directory children remain independently included.
 
-**The archive itself is always complete and verifiable.** Exit `4` describes
-what was collected, not the integrity of what was written: `tzap verify`
-succeeds on these archives, and every member in them is whole.
+**The archive itself is structurally complete and verifiable.** Exit `4`
+describes what was collected, not the integrity of what was written:
+`tzap verify` succeeds on these archives, and every member in them is whole.
 
 The cross-backend target for recoverable per-entry errors, including source
 open failures, metadata degradation, and extraction continuation, is documented
@@ -890,6 +893,15 @@ restores before destination changes; sequential restores remain provisional
 until terminal verification and commit. `--restore system` requires explicit
 authorization, while unsupported native application remains a hard error unless
 `--allow-degraded` is explicitly selected.
+
+After preflight, a payload envelope failure is reported against each dependent
+entry and extraction continues for entries backed by other readable envelopes.
+The extraction report marks the operation Partial and lists restored paths and
+failed entries. Archive open, key, index, and destination write failures remain
+operation-wide errors. Unsafe paths and overwrite refusals are attributed to the
+affected entry, which is skipped while safe siblings continue. A caller using
+the report-returning library APIs can inspect per-entry outcomes; the
+compatibility extraction APIs return the first entry error when any entry fails.
 The CLI diagnostic fields, restore-phase numbers, repeated per-member warning
 behavior, and the common Linux creation-time limitation are explained in
 [`tzap-cli-reference.md`](tzap-cli-reference.md#reading-degraded-metadata-diagnostics).

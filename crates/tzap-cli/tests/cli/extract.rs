@@ -549,8 +549,8 @@ fn cli_extract_with_overwrite_enabled() {
         .unwrap()
         .args(["extract", "--keyfile", keyfile.to_str().unwrap(), "--directory", output.to_str().unwrap(), archive.to_str().unwrap()])
         .assert()
-        .code(13)
-        .stderr(predicate::str::contains("unsafe-path"));
+        .code(4)
+        .stderr(predicate::str::contains("warning: skipped hello.txt during destination"));
 
     Command::cargo_bin("tzap")
         .unwrap()
@@ -931,8 +931,8 @@ fn cli_extract_corrupt_archive_reports_corruption() {
         .unwrap()
         .args(["extract", "--keyfile", keyfile.to_str().unwrap(), archive.to_str().unwrap(), "hello.txt"])
         .assert()
-        .code(11)
-        .stderr(predicate::str::contains("corrupt-payload"));
+        .code(4)
+        .stderr(predicate::str::contains("warning: skipped hello.txt during decode-entry"));
 }
 
 #[test]
@@ -958,8 +958,8 @@ fn cli_extract_without_overwrite_when_destination_exists_is_rejected() {
         .unwrap()
         .args(["extract", "--keyfile", keyfile.to_str().unwrap(), "--directory", output.to_str().unwrap(), archive.to_str().unwrap(), "hello.txt"])
         .assert()
-        .code(13)
-        .stderr(predicate::str::contains("unsafe-path"));
+        .code(4)
+        .stderr(predicate::str::contains("warning: skipped hello.txt during destination"));
 }
 
 #[test]

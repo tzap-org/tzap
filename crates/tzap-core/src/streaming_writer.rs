@@ -151,6 +151,8 @@ where
                 mode: 0o644,
                 mtime: ArchiveTimestamp::UNIX_EPOCH,
                 portable_metadata: PortableFileMetadata::default(),
+                file_entry_flags: 0,
+                metadata_omissions: Vec::new(),
             },
             &mut payload,
         )?;
@@ -196,6 +198,8 @@ where
                     mode: member.mode,
                     mtime: member.mtime,
                     portable_metadata: member.portable_metadata,
+                    file_entry_flags: 0,
+                    metadata_omissions: Vec::new(),
                 },
                 payload,
             )
@@ -218,7 +222,9 @@ where
 fn format_error_from_archive_write_error(error: ArchiveWriteError) -> FormatError {
     match error {
         ArchiveWriteError::Format(error) => error,
-        ArchiveWriteError::Io(_) => FormatError::WriterInvariant("in-memory archive writer failed"),
+        ArchiveWriteError::SourceFailure { .. } | ArchiveWriteError::Cancelled | ArchiveWriteError::Io(_) => {
+            FormatError::WriterInvariant("in-memory archive writer failed")
+        }
     }
 }
 
@@ -1283,7 +1289,7 @@ mod tests {
         )
         .unwrap_err();
 
-        assert!(matches!(error, ArchiveWriteError::Io(_)));
+        assert!(matches!(error, ArchiveWriteError::SourceFailure { .. } | ArchiveWriteError::Io(_)));
     }
 
     #[test]
