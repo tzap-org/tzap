@@ -2015,6 +2015,18 @@ fn same_os_restore_reports_system_xattr_as_policy_skipped() {
         diagnostic.metadata_class == "system-extended-attribute" && diagnostic.status == crate::tar_model::MetadataDiagnosticStatus::Skipped
     }));
     assert_eq!(xattr::get(root.path().join("label.txt"), "security.selinux").unwrap(), None);
+
+    let report_root = tempfile::tempdir().unwrap();
+    let report = opened
+        .extract_indexed_files_report_to(
+            report_root.path(),
+            SafeExtractionOptions { restore_policy: RestorePolicy::SameOs, ..SafeExtractionOptions::default() },
+            1,
+        )
+        .unwrap();
+    assert_eq!(report.operation_outcome, crate::format::OperationOutcome::Complete);
+    assert!(report.entry_outcomes.is_empty(), "policy-selected metadata omission is not a degraded extraction");
+    assert_eq!(fs::read(report_root.path().join("label.txt")).unwrap(), b"payload");
 }
 
 #[cfg(target_os = "linux")]

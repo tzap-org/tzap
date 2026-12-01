@@ -1378,6 +1378,31 @@ fn cli_create_missing_input_writes_empty_archive_with_partial_status() {
 }
 
 #[test]
+fn cli_create_skips_missing_input_and_archives_readable_sibling() {
+    let temp = tempdir().unwrap();
+    let keyfile = temp.path().join("key.hex");
+    let missing = temp.path().join("missing.txt");
+    let readable = temp.path().join("readable.txt");
+    let output = temp.path().join("sample.tzap");
+
+    fs::write(&keyfile, KEY_HEX).unwrap();
+    fs::write(&readable, b"keep this sibling\n").unwrap();
+
+    Command::cargo_bin("tzap")
+        .unwrap()
+        .args(["create", "--keyfile", keyfile.to_str().unwrap(), "-o", output.to_str().unwrap(), missing.to_str().unwrap(), readable.to_str().unwrap()])
+        .assert()
+        .code(4)
+        .stderr(predicate::str::contains("warning: skipped"));
+
+    Command::cargo_bin("tzap").unwrap().args(["verify", "--keyfile", keyfile.to_str().unwrap(), output.to_str().unwrap()]).assert().success();
+    let listing = Command::cargo_bin("tzap").unwrap().args(["list", "--keyfile", keyfile.to_str().unwrap(), output.to_str().unwrap()]).assert().success();
+    let listing = String::from_utf8_lossy(&listing.get_output().stdout);
+    assert!(listing.contains("readable.txt"), "healthy sibling should be in archive: {listing}");
+    assert!(!listing.contains("missing.txt"), "missing input must not be claimed: {listing}");
+}
+
+#[test]
 fn cli_create_with_global_quiet_still_emits_partial_warnings_to_stderr() {
     let temp = tempdir().unwrap();
     let keyfile = temp.path().join("key.hex");

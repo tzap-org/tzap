@@ -736,6 +736,32 @@ fn malformed_optional_profiles_are_dropped_without_desynchronizing_file_flags() 
 }
 
 #[test]
+fn colliding_optional_primary_record_is_omitted_while_content_is_kept() {
+    let key = MasterKey::from_raw_key(&[0x48; 32]).unwrap();
+    let mut native = NativeFileMetadata::default();
+    native.primary_pax_records.insert("mtime".into(), b"-0".to_vec());
+    let metadata = PortableFileMetadata { native, ..PortableFileMetadata::default() };
+    let sources = [RegularFile {
+        path: "collision.txt",
+        contents: b"content survives",
+        mode: 0o644,
+        mtime: ArchiveTimestamp::new(1_700_000_000, 123_456_700),
+        portable_metadata: metadata,
+    }];
+    let mut sink = MemoryArchiveSink::default();
+
+    let summary = write_archive_sources_to_sink(&sources, &key, single_volume_metadata_test_options(), None, &KdfParams::Raw, None, None, &mut sink).unwrap();
+
+    assert_eq!(summary.operation_outcome, OperationOutcome::Partial);
+    assert_eq!(summary.entry_outcomes.len(), 1);
+    assert_eq!(summary.entry_outcomes[0].disposition, ArchiveEntryDisposition::KeptWithoutOptionalMetadata);
+    assert!(summary.entry_outcomes[0].cause.contains("primary record mtime"));
+    let opened = open_archive(&sink.volumes[0], &key).unwrap();
+    assert_eq!(opened.extract_file("collision.txt").unwrap(), Some(b"content survives".to_vec()));
+    opened.verify().unwrap();
+}
+
+#[test]
 fn invalid_auxiliary_record_is_omitted_and_later_record_keeps_canonical_ordinal() {
     let key = MasterKey::from_raw_key(&[0x47; 32]).unwrap();
     let metadata = PortableFileMetadata {
@@ -2164,6 +2190,14 @@ fn source_failures_skip_only_the_member_and_replan() {
     let archive = open_archive(&sink.volumes[0], &key).unwrap();
     archive.verify_content().unwrap();
     assert_eq!(archive.list_files().unwrap().iter().map(|entry| entry.path.as_str()).collect::<Vec<_>>(), ["healthy"]);
+
+    let mut all_failed_sink = MemoryArchiveSink::default();
+    let all_failed = write_archive_sources_to_sink_ordered_parallel(&files[..2], &key, options, &KdfParams::Raw, None, None, &mut all_failed_sink).unwrap();
+    assert_eq!(all_failed.operation_outcome, OperationOutcome::Partial);
+    assert_eq!(all_failed.entry_outcomes.len(), 2);
+    let empty_archive = open_archive(&all_failed_sink.volumes[0], &key).unwrap();
+    empty_archive.verify_content().unwrap();
+    assert!(empty_archive.list_files().unwrap().is_empty());
 }
 
 /// A sink that fails on a chosen write, so the writer's behaviour on a mid-archive
