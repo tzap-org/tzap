@@ -1607,6 +1607,17 @@ fn windows_capture_rejects_metadata_classes_that_are_not_exactly_supported() {
     assert_ne!(original, u32::MAX);
     // SAFETY: as above; OFFLINE is a settable attribute on this ordinary fixture.
     assert_ne!(unsafe { SetFileAttributesW(wide.as_ptr(), original | FILE_ATTRIBUTE_OFFLINE) }, 0);
+    // Some Windows runners silently discard OFFLINE for ordinary NTFS files.
+    // The pure attribute-class assertions above still cover the policy; only
+    // exercise the filesystem integration when the fixture actually retained it.
+    // SAFETY: the path remains live and NUL-terminated.
+    let observed = unsafe { GetFileAttributesW(wide.as_ptr()) };
+    assert_ne!(observed, u32::MAX);
+    if observed & FILE_ATTRIBUTE_OFFLINE == 0 {
+        // SAFETY: restore the original attributes before returning.
+        assert_ne!(unsafe { SetFileAttributesW(wide.as_ptr(), original) }, 0);
+        return;
+    }
     let error = collect_input_specs(&[offline.to_string_lossy().into_owned()]).unwrap_err();
     assert!(format!("{error:#}").contains("explicit hydration policy"));
     // SAFETY: restore the original attributes so temporary-directory cleanup is ordinary.
@@ -2021,7 +2032,7 @@ fn windows_raw_efs_round_trips_without_plaintext_substitution() {
 
     let master_key = MasterKey::from_raw_key(&[19u8; 32]).unwrap();
     let mut sink = MemoryArchiveSink::default();
-    write_archive_sources_to_sink_ordered_parallel(
+    let write_summary = write_archive_sources_to_sink_ordered_parallel(
         &specs,
         &master_key,
         WriterOptions { stripe_width: 1, volume_loss_tolerance: 0, bit_rot_buffer_pct: 0, ..WriterOptions::default() },
@@ -2035,7 +2046,7 @@ fn windows_raw_efs_round_trips_without_plaintext_substitution() {
     opened.verify().unwrap();
     let output = temp.path().join("efs-output");
     fs::create_dir(&output).unwrap();
-    opened
+    let restore_report = opened
         .extract_all_to(
             &output,
             SafeExtractionOptions { restore_policy: RestorePolicy::System, system_authorized: true, allow_degraded: true, ..SafeExtractionOptions::default() },
@@ -2043,7 +2054,10 @@ fn windows_raw_efs_round_trips_without_plaintext_substitution() {
         .unwrap();
 
     let restored = output.join("encrypted.txt");
-    assert_eq!(fs::read(&restored).unwrap(), plaintext);
+    let restored_content = fs::read(&restored).unwrap_or_else(|error| {
+        panic!("restored EFS file is missing: {error}; writer={write_summary:#?}; index={:?}; report={restore_report:#?}", opened.list_index_entries())
+    });
+    assert_eq!(restored_content, plaintext);
     assert_eq!(fs::read(PathBuf::from(format!("{}:efs-alternate", restored.display()))).unwrap(), alternate_plaintext);
     assert_ne!(fs::metadata(&restored).unwrap().file_attributes() & FILE_ATTRIBUTE_ENCRYPTED, 0);
     assert_eq!(tzap_core::windows_metadata::hash_windows_raw_efs(&restored).unwrap(), (expected_raw_size, expected_raw_hash));

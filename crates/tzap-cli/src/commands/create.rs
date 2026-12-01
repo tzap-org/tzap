@@ -703,6 +703,9 @@ impl RegularFileSource for InputSpec {
     }
 
     fn open(&self) -> std::result::Result<Box<dyn Read + '_>, ArchiveWriteError> {
+        #[cfg(windows)]
+        use std::os::windows::fs::MetadataExt as _;
+
         // Match 7-Zip's practical directory behavior: a directory has no
         // primary data stream, so child activity after the scan must not make
         // the already-planned directory member fail identity validation.
@@ -737,17 +740,26 @@ impl RegularFileSource for InputSpec {
                 #[cfg(not(unix))]
                 SourceEntryKind::Fifo => false,
                 #[cfg(windows)]
-                SourceEntryKind::ReparseDirectory => open_windows_metadata_handle(&self.source)
-                    .and_then(|file| query_windows_reparse_data(&file))
-                    .and_then(|data| validate_windows_known_reparse_data(&data))
-                    .is_ok_and(|kind| matches!(kind, WindowsKnownReparse::Junction | WindowsKnownReparse::Opaque) && metadata.is_dir()),
+                SourceEntryKind::ReparseDirectory => {
+                    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+                    open_windows_metadata_handle(&self.source)
+                        .and_then(|file| query_windows_reparse_data(&file))
+                        .and_then(|data| validate_windows_known_reparse_data(&data))
+                        .is_ok_and(|kind| {
+                            matches!(kind, WindowsKnownReparse::Junction | WindowsKnownReparse::Opaque)
+                                && metadata.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0
+                        })
+                }
                 #[cfg(not(windows))]
                 SourceEntryKind::ReparseDirectory => false,
                 #[cfg(windows)]
-                SourceEntryKind::ReparseRegular => open_windows_metadata_handle(&self.source)
-                    .and_then(|file| query_windows_reparse_data(&file))
-                    .and_then(|data| validate_windows_known_reparse_data(&data))
-                    .is_ok_and(|kind| kind == WindowsKnownReparse::Opaque && !metadata.is_dir()),
+                SourceEntryKind::ReparseRegular => {
+                    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+                    open_windows_metadata_handle(&self.source)
+                        .and_then(|file| query_windows_reparse_data(&file))
+                        .and_then(|data| validate_windows_known_reparse_data(&data))
+                        .is_ok_and(|kind| kind == WindowsKnownReparse::Opaque && metadata.file_attributes() & FILE_ATTRIBUTE_DIRECTORY == 0)
+                }
                 #[cfg(not(windows))]
                 SourceEntryKind::ReparseRegular => false,
                 SourceEntryKind::Regular => false,

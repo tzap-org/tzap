@@ -130,6 +130,8 @@ pub(crate) fn query_linux_sparse_extents(file: &File, logical_size: u64) -> io::
 
 #[cfg(windows)]
 pub(crate) fn collect_windows_known_reparse_input(input: &Path, archive_path: &Path, metadata: fs::Metadata, out: &mut Vec<InputSpec>) -> Result<()> {
+    use std::os::windows::fs::MetadataExt as _;
+
     let file = open_windows_metadata_handle(input).with_context(|| format!("failed to open Windows reparse point {}", input.display()))?;
     let mut identity = input_identity(&metadata).with_context(|| format!("failed to identify reparse point {}", input.display()))?;
     augment_windows_input_identity(&mut identity, &file).with_context(|| format!("failed to identify reparse point {}", input.display()))?;
@@ -172,7 +174,7 @@ pub(crate) fn collect_windows_known_reparse_input(input: &Path, archive_path: &P
             out.push(InputSpec {
                 source: input.to_owned(),
                 archive_path,
-                entry_kind: if metadata.is_dir() { SourceEntryKind::ReparseDirectory } else { SourceEntryKind::ReparseRegular },
+                entry_kind: if metadata.file_attributes() & 0x0000_0010 != 0 { SourceEntryKind::ReparseDirectory } else { SourceEntryKind::ReparseRegular },
                 link_target: None,
                 mode: readonly_mode(&metadata),
                 mtime: identity.mtime,
