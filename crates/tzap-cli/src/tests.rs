@@ -2075,7 +2075,8 @@ fn windows_raw_efs_round_trips_without_plaintext_substitution() {
     let directory_wide = encrypted_directory.as_os_str().encode_wide().chain(std::iter::once(0)).collect::<Vec<_>>();
     // SAFETY: the directory path is NUL-terminated and remains live for the call.
     assert_ne!(unsafe { EncryptFileW(directory_wide.as_ptr()) }, 0);
-    let error = collect_input_specs(&[encrypted_directory.to_string_lossy().into_owned()]).unwrap_err();
+    let mut directory_specs = Vec::new();
+    let error = collect_one_input_spec(&encrypted_directory, Path::new("encrypted-directory"), &mut directory_specs).unwrap_err();
     assert!(format!("{error:#}").contains("CREATE_FOR_DIR"));
 }
 
