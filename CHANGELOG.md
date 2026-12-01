@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+## 0.3.1 - 2026-12-01
+
+- Makes archive and bootstrap output publication transactional, preserving
+  existing outputs when a forced multi-file replacement fails and cleaning up
+  stale volume siblings after a successful recreate.
+- Tightens archive creation and restore validation, including duplicate output
+  detection, case-insensitive destination checks, extraction limits, and
+  malformed metadata handling.
+- Fixes timestamp and metadata edge cases, including optional timestamps that
+  the archive format cannot encode, and improves streamed tar and auxiliary
+  metadata handling.
+- Updates `rustix` for a RustSec advisory and upgrades Ed25519 signing to
+  `ed25519-dalek` 3.
+- Adds a macOS CLI build script and hardens release workflow input handling.
+
 ## 0.3.0 - 2026-11-24
 
 - Signs and submits both macOS release binaries to Apple's notarization service
