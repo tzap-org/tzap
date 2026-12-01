@@ -308,6 +308,30 @@ mod tests {
     }
 
     #[test]
+    fn native_timestamp_samples_win_without_a_conflict_gate() {
+        let mut native = NativeFileMetadata::default();
+        native.primary_pax_records.insert("LIBARCHIVE.creationtime".into(), b"1700000123.5".to_vec());
+        native.primary_pax_records.insert("atime".into(), b"1700000456.25".to_vec());
+        let assembled =
+            assemble_portable_file_metadata(native, None, None, Some(ArchiveTimestamp::new(1_600_000_000, 1)), Some(ArchiveTimestamp::new(1_600_000_001, 2)));
+
+        assert_eq!(assembled.created, Some(ArchiveTimestamp::new(1_700_000_123, 500_000_000)));
+        assert_eq!(assembled.accessed, Some(ArchiveTimestamp::new(1_700_000_456, 250_000_000)));
+    }
+
+    #[test]
+    fn malformed_or_unrepresentable_optional_timestamps_are_omitted() {
+        let mut native = NativeFileMetadata::default();
+        native.primary_pax_records.insert("LIBARCHIVE.creationtime".into(), b"-0.5".to_vec());
+        let assembled =
+            assemble_portable_file_metadata(native, None, None, Some(ArchiveTimestamp::new(-1, 500_000_000)), Some(ArchiveTimestamp::new(-1, 500_000_000)));
+
+        assert_eq!(assembled.created, None, "the malformed native sample and unencodable fallback are both omitted");
+        assert_eq!(assembled.accessed, None, "TZAP cannot encode negative zero");
+        assert!(!assembled.native.primary_pax_records.contains_key("LIBARCHIVE.creationtime"));
+    }
+
+    #[test]
     fn capture_reads_a_regular_file_without_following_anything() {
         let temp = tempfile::tempdir().unwrap();
         let file = temp.path().join("a.bin");

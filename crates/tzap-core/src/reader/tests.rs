@@ -2016,6 +2016,21 @@ fn same_os_restore_reports_system_xattr_as_policy_skipped() {
     }));
     assert_eq!(xattr::get(root.path().join("label.txt"), "security.selinux").unwrap(), None);
 
+    let degraded_root = tempfile::tempdir().unwrap();
+    let degraded = opened
+        .extract_indexed_files_report_to(
+            degraded_root.path(),
+            SafeExtractionOptions { restore_policy: RestorePolicy::System, system_authorized: true, allow_degraded: true, ..SafeExtractionOptions::default() },
+            1,
+        )
+        .unwrap();
+    assert_eq!(degraded.operation_outcome, crate::format::OperationOutcome::Partial);
+    assert!(degraded
+        .entry_outcomes
+        .iter()
+        .any(|outcome| { outcome.archive_path == "label.txt" && outcome.disposition == crate::format::ArchiveEntryDisposition::RestoredWithDegradation }));
+    assert_eq!(fs::read(degraded_root.path().join("label.txt")).unwrap(), b"payload");
+
     let report_root = tempfile::tempdir().unwrap();
     let report = opened
         .extract_indexed_files_report_to(
