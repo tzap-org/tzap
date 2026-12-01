@@ -2656,7 +2656,10 @@ fn windows_junction_round_trips_as_skipped_placeholder_and_exact_reparse_data() 
             SafeExtractionOptions { restore_policy: RestorePolicy::System, allow_degraded: true, system_authorized: true, ..SafeExtractionOptions::default() },
         )
         .unwrap();
-    let exact_handle = open_windows_metadata_handle(&exact_output.join("junction")).unwrap_or_else(|error| panic!("{error}; report={exact_report:#?}"));
+    let exact_path = exact_output.join("junction");
+    let exact_entries = fs::read_dir(&exact_output).map(|entries| entries.filter_map(Result::ok).map(|entry| entry.file_name()).collect::<Vec<_>>());
+    let exact_handle = open_windows_metadata_handle(&exact_path)
+        .unwrap_or_else(|error| panic!("{error}; report={exact_report:#?}; entries={exact_entries:#?}; path_metadata={:?}", fs::symlink_metadata(&exact_path)));
     assert_eq!(query_windows_reparse_data(&exact_handle).unwrap(), expected_reparse);
 }
 

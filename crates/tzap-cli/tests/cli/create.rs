@@ -2534,7 +2534,10 @@ fn cli_create_says_a_skipped_directory_took_its_contents_with_it() {
 }
 
 /// `--dry-run` keeps readable content when only optional metadata is unavailable.
-#[cfg(unix)]
+// This exercises optional macOS native metadata capture. Linux must open every
+// regular file first to discover sparse extents, so an unreadable file is a
+// skipped input there rather than metadata degradation.
+#[cfg(target_os = "macos")]
 #[test]
 fn cli_create_dry_run_reports_the_inputs_the_real_run_would_skip() {
     use std::os::unix::fs::PermissionsExt as _;
