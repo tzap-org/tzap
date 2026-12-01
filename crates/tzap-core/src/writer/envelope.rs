@@ -2597,6 +2597,7 @@ pub(crate) fn merge_native_primary_metadata(pax_records: &mut crate::entry_metad
     let mut candidate = pax_records.clone();
     candidate.insert("TZAP.metadata.required-profiles".into(), required.join(",").into_bytes());
     candidate.insert("TZAP.metadata.optional-profiles".into(), optional.join(",").into_bytes());
+    let mut acl_records = Vec::new();
     for (key, value) in &native.primary_pax_records {
         if candidate.contains_key(key)
             || matches!(key.as_str(), "path" | "linkpath" | "size" | "uid" | "gid" | "uname" | "gname" | "mtime")
@@ -2606,10 +2607,23 @@ pub(crate) fn merge_native_primary_metadata(pax_records: &mut crate::entry_metad
             omissions.push(format!("primary record {key}"));
             continue;
         }
+        if key.starts_with("TZAP.acl.") || key.starts_with("SCHILY.acl.") {
+            acl_records.push((key.clone(), value.clone()));
+            continue;
+        }
         candidate.insert(key.clone(), value.clone());
         if crate::entry_metadata::parse_primary_metadata(&candidate).is_err() {
             candidate.remove(key);
             omissions.push(format!("primary record {key}"));
+        }
+    }
+    if !acl_records.is_empty() {
+        let mut acl_candidate = candidate.clone();
+        acl_candidate.extend(acl_records.iter().cloned());
+        if crate::entry_metadata::parse_primary_metadata(&acl_candidate).is_ok() {
+            candidate = acl_candidate;
+        } else {
+            omissions.extend(acl_records.iter().map(|(key, _)| format!("primary record {key}")));
         }
     }
     *pax_records = candidate;

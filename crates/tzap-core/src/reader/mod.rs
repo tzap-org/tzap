@@ -3007,18 +3007,15 @@ impl OpenedArchive {
         #[cfg(windows)]
         if options.restore_policy == crate::entry_metadata::RestorePolicy::System && options.system_authorized {
             let mut diagnostics_by_path = restored.drain(..).collect::<BTreeMap<_, _>>();
-            for (_, _, member) in &planned {
-                let Some(diagnostics) = diagnostics_by_path.get_mut(&member.path) else { continue };
+            for (path, _, member) in &planned {
+                let Some(diagnostics) = diagnostics_by_path.get_mut(path) else { continue };
                 if !matches!(member.kind, TarEntryKind::Regular | TarEntryKind::Symlink) {
                     continue;
                 }
                 let metadata = member.v45_metadata.as_ref().ok_or(FormatError::InvalidArchive("revision-45 member metadata is missing"))?;
                 replay_windows_descendant_metadata(root, &member.path, member.kind, metadata, options, diagnostics)?;
             }
-            restored = planned
-                .iter()
-                .filter_map(|(_, _, member)| diagnostics_by_path.remove(&member.path).map(|diagnostics| (member.path.clone(), diagnostics)))
-                .collect();
+            restored = planned.iter().filter_map(|(path, _, _)| diagnostics_by_path.remove(path).map(|diagnostics| (path.clone(), diagnostics))).collect();
         }
         #[cfg(target_os = "macos")]
         if options.restore_policy != crate::entry_metadata::RestorePolicy::Content {

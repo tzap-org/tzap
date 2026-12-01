@@ -762,6 +762,27 @@ fn colliding_optional_primary_record_is_omitted_while_content_is_kept() {
 }
 
 #[test]
+fn best_effort_primary_metadata_keeps_acl_data_with_its_declarations() {
+    let native = NativeFileMetadata {
+        required_profiles: vec![LINUX_PROFILE.into(), POSIX_PROFILE.into()],
+        primary_pax_records: BTreeMap::from([
+            ("SCHILY.acl.access".into(), b"user::rw-,group::r--,other::---,user:123:r--,mask::r--".to_vec()),
+            ("TZAP.acl.projection".into(), b"exact".to_vec()),
+            ("TZAP.acl.syntax".into(), b"schily-posix1e-extra-id-v1".to_vec()),
+        ]),
+        ..NativeFileMetadata::default()
+    };
+    let mut pax = portable_primary_pax(b"fifo", 0o644, "linux", false).unwrap();
+
+    let omissions = super::envelope::merge_native_primary_metadata(&mut pax, &native);
+
+    assert!(omissions.is_empty(), "unexpected metadata omissions: {omissions:?}");
+    parse_primary_metadata(&pax).unwrap();
+    assert!(pax.contains_key("SCHILY.acl.access"));
+    assert_eq!(pax.get("TZAP.acl.projection").map(Vec::as_slice), Some(b"exact".as_slice()));
+}
+
+#[test]
 fn invalid_auxiliary_record_is_omitted_and_later_record_keeps_canonical_ordinal() {
     let key = MasterKey::from_raw_key(&[0x47; 32]).unwrap();
     let metadata = PortableFileMetadata {
