@@ -2038,6 +2038,12 @@ fn windows_raw_efs_round_trips_without_plaintext_substitution() {
     assert_eq!(raw.meta["TZAP.aux.meta.efs-version"], b"1");
     let (expected_raw_size, expected_raw_hash) = tzap_core::windows_metadata::hash_windows_raw_efs(&source).unwrap();
     assert_eq!(raw.stored_payload_size(), expected_raw_size);
+    for (ordinal, record) in specs[0].portable_metadata.native.auxiliary_records.iter().enumerate().filter(|(_, record)| record.is_streamed()) {
+        let mut reader = specs[0].open_auxiliary(ordinal).unwrap_or_else(|error| panic!("failed to open {} source: {error}", record.kind));
+        let mut streamed = Vec::new();
+        reader.read_to_end(&mut streamed).unwrap_or_else(|error| panic!("failed to read {} source: {error}", record.kind));
+        assert_eq!(streamed.len() as u64, record.stored_payload_size(), "{} stream size changed", record.kind);
+    }
 
     let master_key = MasterKey::from_raw_key(&[19u8; 32]).unwrap();
     let mut sink = MemoryArchiveSink::default();
