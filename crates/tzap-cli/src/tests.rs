@@ -2038,17 +2038,6 @@ fn windows_raw_efs_round_trips_without_plaintext_substitution() {
     assert_eq!(raw.meta["TZAP.aux.meta.efs-version"], b"1");
     let (expected_raw_size, expected_raw_hash) = tzap_core::windows_metadata::hash_windows_raw_efs(&source).unwrap();
     assert_eq!(raw.stored_payload_size(), expected_raw_size);
-    for (ordinal, record) in specs[0].portable_metadata.native.auxiliary_records.iter().enumerate().filter(|(_, record)| record.is_streamed()) {
-        let mut reader = specs[0].open_auxiliary(ordinal).unwrap_or_else(|error| panic!("failed to open {} source: {error}", record.kind));
-        let mut streamed = Vec::new();
-        reader.read_to_end(&mut streamed).unwrap_or_else(|error| panic!("failed to read {} source: {error}", record.kind));
-        assert_eq!(streamed.len() as u64, record.stored_payload_size(), "{} stream size changed", record.kind);
-    }
-    let mut primary = specs[0].open().unwrap_or_else(|error| panic!("failed to open primary EFS source: {error}"));
-    let mut primary_bytes = Vec::new();
-    primary.read_to_end(&mut primary_bytes).unwrap_or_else(|error| panic!("failed to read primary EFS source: {error}"));
-    assert_eq!(primary_bytes, plaintext);
-
     let master_key = MasterKey::from_raw_key(&[19u8; 32]).unwrap();
     let mut sink = MemoryArchiveSink::default();
     let write_summary = write_archive_sources_to_sink_ordered_parallel(

@@ -785,6 +785,15 @@ impl RegularFileSource for InputSpec {
             }
             return Ok(Box::new(io::empty()));
         }
+        #[cfg(windows)]
+        if self.sparse_extents.is_none() && self.portable_metadata.native.auxiliary_records.iter().any(|record| record.kind == "windows.efs-raw") {
+            // ReadEncryptedFileRaw requires the raw EFS stream to finish before
+            // a normal data handle for this file is opened. The writer consumes
+            // auxiliary sections before the primary payload, so defer File::open
+            // until that point instead of holding a competing handle throughout
+            // the raw export.
+            return Ok(Box::new(DeferredEfsPrimaryReader { path: &self.source, file: None, remaining: self.size }));
+        }
         let file = open_input_for_archiving(&self.source).map_err(ArchiveWriteError::Io)?;
         if let Some(extents) = self.sparse_extents.as_deref() {
             return Ok(Box::new(SparseExtentInputReader { file, expected_extents: extents, extent_index: 0, extent_remaining: 0 }) as Box<dyn Read + '_>);
@@ -832,6 +841,32 @@ impl RegularFileSource for InputSpec {
         }
         #[cfg(not(any(windows, target_os = "macos")))]
         Err(FormatError::WriterUnsupported("streamed Windows auxiliary sources require Windows").into())
+    }
+}
+
+#[cfg(windows)]
+struct DeferredEfsPrimaryReader<'a> {
+    path: &'a Path,
+    file: Option<File>,
+    remaining: u64,
+}
+
+#[cfg(windows)]
+impl Read for DeferredEfsPrimaryReader<'_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() || self.remaining == 0 {
+            return Ok(0);
+        }
+        if self.file.is_none() {
+            self.file = Some(File::open(self.path)?);
+        }
+        let limit = out.len().min(usize::try_from(self.remaining).unwrap_or(usize::MAX));
+        let count = self.file.as_mut().expect("deferred EFS file was opened").read(&mut out[..limit])?;
+        if count == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "source ended before its declared size"));
+        }
+        self.remaining -= count as u64;
+        Ok(count)
     }
 }
 
