@@ -2221,6 +2221,36 @@ fn source_failures_skip_only_the_member_and_replan() {
     assert!(empty_archive.list_files().unwrap().is_empty());
 }
 
+#[test]
+fn cancellation_from_archive_sink_stops_writing_and_returns_cancelled() {
+    struct CancellingSink {
+        writes_seen: usize,
+    }
+
+    impl ArchiveWriteSink for CancellingSink {
+        fn begin_archive(&mut self, _volume_count: usize) -> Result<(), ArchiveWriteError> {
+            Ok(())
+        }
+
+        fn write_volume(&mut self, _volume_index: usize, _bytes: &[u8]) -> Result<(), ArchiveWriteError> {
+            self.writes_seen += 1;
+            Err(ArchiveWriteError::Cancelled)
+        }
+
+        fn write_bootstrap_sidecar(&mut self, _bytes: &[u8]) -> Result<(), ArchiveWriteError> {
+            Ok(())
+        }
+    }
+
+    let key = MasterKey::from_raw_key(&[74u8; 32]).unwrap();
+    let files = [RegularFile::new("cancelled.bin", b"must not be reported as archived")];
+    let mut sink = CancellingSink { writes_seen: 0 };
+    let result = write_archive_sources_to_sink(&files, &key, single_volume_metadata_test_options(), None, &KdfParams::Raw, None, None, &mut sink);
+
+    assert!(matches!(result, Err(ArchiveWriteError::Cancelled)));
+    assert_eq!(sink.writes_seen, 1, "the writer must stop after the sink reports cancellation");
+}
+
 /// A sink that fails on a chosen write, so the writer's behaviour on a mid-archive
 /// failure can be observed.
 struct FailingArchiveSink {

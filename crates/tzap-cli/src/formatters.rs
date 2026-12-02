@@ -594,6 +594,7 @@ pub(crate) fn classify_format_error(err: &FormatError) -> Diagnostic {
             exit_code: EXIT_UNSUPPORTED_FEATURE,
             action: "use a supported archive shape or upgrade tzap",
         },
+        FormatError::WriterInvariant(_) => Diagnostic { label: "error", exit_code: EXIT_GENERIC, action: "report this internal error" },
         _ => Diagnostic {
             label: "corrupt-archive",
             exit_code: EXIT_CORRUPT_ARCHIVE,

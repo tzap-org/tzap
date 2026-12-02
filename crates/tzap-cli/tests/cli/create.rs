@@ -1240,6 +1240,36 @@ fn cli_create_signed_archive_and_verify_root_auth_profiles() {
 }
 
 #[test]
+fn cli_create_missing_signing_key_stops_before_writing_archive() {
+    let temp = tempdir().unwrap();
+    let keyfile = temp.path().join("key.hex");
+    let missing_signing_key = temp.path().join("missing-signing-key.hex");
+    let input = temp.path().join("input.txt");
+    let archive = temp.path().join("must-not-exist.tzap");
+
+    fs::write(&keyfile, KEY_HEX).unwrap();
+    fs::write(&input, b"protected payload\n").unwrap();
+
+    Command::cargo_bin("tzap")
+        .unwrap()
+        .args([
+            "create",
+            "--keyfile",
+            keyfile.to_str().unwrap(),
+            "--signing-key",
+            missing_signing_key.to_str().unwrap(),
+            "-o",
+            archive.to_str().unwrap(),
+            input.to_str().unwrap(),
+        ])
+        .assert()
+        .code(3)
+        .stderr(predicate::str::contains("failed to read Ed25519 signing key seed"));
+
+    assert!(!archive.exists(), "a required signing key failure must not leave an unsigned archive behind");
+}
+
+#[test]
 fn cli_create_x509_signed_archive_and_verify_certificate_details() {
     let temp = tempdir().unwrap();
     let keyfile = temp.path().join("key.hex");
@@ -1793,6 +1823,7 @@ fn cli_create_rejects_existing_output_without_force() {
         .assert()
         .code(1)
         .stderr(predicate::str::contains("already exists"));
+    assert_eq!(fs::read(&output).unwrap(), b"existing\n", "hard-stop refusal must preserve the existing archive bytes");
 
     Command::cargo_bin("tzap")
         .unwrap()

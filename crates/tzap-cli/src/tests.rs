@@ -752,6 +752,18 @@ fn classify_error_maps_wrapped_core_errors_and_fallbacks() {
     assert_eq!(diagnostic.exit_code, EXIT_IO);
     assert_eq!(diagnostic.action, "check file paths and permissions");
 
+    let cancelled = anyhow!(ArchiveWriteError::Cancelled);
+    let diagnostic = classify_error(&cancelled);
+    assert_eq!(diagnostic.label, "cancelled");
+    assert_eq!(diagnostic.exit_code, EXIT_IO);
+    assert_eq!(diagnostic.action, "cancelled");
+
+    let invariant = anyhow!(ArchiveWriteError::Format(FormatError::WriterInvariant("test invariant failure")));
+    let diagnostic = classify_error(&invariant);
+    assert_eq!(diagnostic.label, "error", "internal invariants must not be mislabeled as invalid user input");
+    assert_eq!(diagnostic.exit_code, EXIT_GENERIC);
+    assert_eq!(diagnostic.action, "report this internal error");
+
     let extract_format = anyhow!(ExtractError::Format(FormatError::UnsupportedFormatVersion(2)));
     let diagnostic = classify_error(&extract_format);
     assert_eq!(diagnostic.label, "unsupported-revision");

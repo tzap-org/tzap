@@ -73,6 +73,33 @@ Optional timestamps and native metadata have no direct equivalent across all
 these tools; their absence, conflict, or unsupported form must not block file
 content.
 
+## Test coverage for the 17 areas
+
+The tests below exercise the policy at the CLI, writer, reader, and restore
+boundaries. Together they cover complete output, partial output that remains
+usable, and operation-wide failures. Platform-specific fixtures are gated to
+the host that can create them.
+
+| # | Test coverage |
+| ---: | --- |
+| 1 | `cli_create_says_a_skipped_directory_took_its_contents_with_it`; the denied directory is named, its children are omitted, and readable siblings remain in a verified archive. |
+| 2 | `cli_create_skips_missing_input_and_archives_readable_sibling`; `source_failures_skip_only_the_member_and_replan` covers source-open failure in the writer. |
+| 3 | `source_failures_skip_only_the_member_and_replan` injects a source-read failure after bytes were read, then verifies and lists the replanned archive. |
+| 4 | `cli_create_dry_run_reports_the_inputs_the_real_run_would_skip`, `partial_capture_diagnostics_preserve_authenticated_omission_details`, `generic_xattr_auxiliary_failure_is_bound_to_pinned_special_object`, and `unsupported_required_profile_needs_explicit_degraded_restore`. |
+| 5 | `native_timestamp_samples_win_without_a_conflict_gate` and `malformed_or_unrepresentable_optional_timestamps_are_omitted` cover conflicting and unencodable timestamp samples. |
+| 6 | `unsupported_required_profile_needs_explicit_degraded_restore`, `windows_capture_rejects_metadata_classes_that_are_not_exactly_supported`, `cli_linux_entry_kind_restore_policy_matrix`, `cli_windows_entry_kind_restore_policy_matrix`, `cli_macos_entry_kind_restore_policy_matrix`, and `cli_extract_cross_os_restore_policy_matrix`. |
+| 7 | `malformed_optional_profiles_are_dropped_without_desynchronizing_file_flags`, `colliding_optional_primary_record_is_omitted_while_content_is_kept`, and `invalid_auxiliary_record_is_omitted_and_later_record_keeps_canonical_ordinal`. |
+| 8 | `cli_extract_corrupt_archive_reports_corruption`, `cli_extract_skipped_destination_keeps_healthy_sibling_and_reports_partial_success`, `overwrite_publish_failure_preserves_the_destination_leaf`, and `content_restore_reports_portable_mode_and_mtime_as_skipped`. |
+| 9 | `safe_restore_rejects_unsafe_paths_and_overwrites`, `skipped_entries_do_not_create_destination_parents`, and `cli_extract_unsafe_path_is_rejected_for_stdout`. |
+| 10 | `cli_create_completes_when_an_input_disappears_before_its_bytes_are_read`, `macos_metadata_capture_rejects_a_replaced_source_object`, and `macos_symlink_capture_rejects_a_replaced_link_object`. |
+| 11 | `cli_create_rejects_volumes_zero`, `cli_create_stdin_modes_reject_conflicting_mode_flags`, `cli_extract_dry_run_conflicts_with_stdout`, and `cli_jobs_must_be_at_least_one` assert usage exits. |
+| 12 | `a_write_failure_mid_archive_surfaces_and_leaves_no_usable_archive`, `failed_forced_multi_output_publish_restores_existing_outputs`, `cli_create_raw_stdin_known_size_mismatch_removes_output_path`, and `cli_create_raw_stdin_known_size_multi_volume_mismatch_removes_output_paths`. |
+| 13 | `cli_verify_missing_archive_file_is_io_error`, `cli_reports_corrupt_header_magic`, `cli_extract_wrong_key_fails_with_stable_category`, and `cli_extract_corrupt_archive_reports_corruption` cover unavailable and malformed archives. |
+| 14 | `cli_create_requires_key_source_before_running`, `cli_create_rejects_password_source_conflicts`, `cli_create_with_password_stdin_rejects_empty_passphrase`, `cli_create_missing_signing_key_stops_before_writing_archive`, `cli_create_signed_archive_and_verify_root_auth_profiles`, and `cli_create_x509_signed_archive_and_verify_certificate_details`. |
+| 15 | `cancellation_from_archive_sink_stops_writing_and_returns_cancelled` verifies prompt writer termination; `classify_error_maps_wrapped_core_errors_and_fallbacks` checks the stable cancelled diagnostic. |
+| 16 | `cli_create_rejects_size_overflow`, `metadata_class_planning_rejects_oversized_dictionary`, `extraction_rejects_logical_payload_above_total_size_cap`, and `selected_restore_enforces_aggregate_extraction_size_before_writing`. |
+| 17 | `hardlink_writer_rejects_native_file_object_metadata`, `a_write_failure_mid_archive_surfaces_and_leaves_no_usable_archive`, and `classify_error_maps_wrapped_core_errors_and_fallbacks` cover invariant failures and neutral error classification. |
+
 ## Current implementation gaps
 
 - `tzap-cli` already skips inputs discovered during directory traversal and

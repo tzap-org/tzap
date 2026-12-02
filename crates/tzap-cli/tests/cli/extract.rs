@@ -888,6 +888,7 @@ fn cli_extract_wrong_key_fails_with_stable_category() {
     let bad_key = temp.path().join("bad.hex");
     let input = temp.path().join("hello.txt");
     let archive = temp.path().join("sample.tzap");
+    let output = temp.path().join("out");
 
     fs::write(&keyfile, KEY_HEX).unwrap();
     fs::write(&bad_key, BAD_KEY_HEX).unwrap();
@@ -901,10 +902,11 @@ fn cli_extract_wrong_key_fails_with_stable_category() {
 
     Command::cargo_bin("tzap")
         .unwrap()
-        .args(["extract", "--keyfile", bad_key.to_str().unwrap(), archive.to_str().unwrap(), "hello.txt"])
+        .args(["extract", "--keyfile", bad_key.to_str().unwrap(), "-C", output.to_str().unwrap(), archive.to_str().unwrap(), "hello.txt"])
         .assert()
         .code(10)
         .stderr(predicate::str::contains("wrong-key"));
+    assert!(!output.exists(), "archive-wide authentication failure must stop before creating extraction output");
 }
 
 #[test]
@@ -933,6 +935,39 @@ fn cli_extract_corrupt_archive_reports_corruption() {
         .assert()
         .code(4)
         .stderr(predicate::str::contains("warning: skipped hello.txt during decode-entry"));
+}
+
+#[test]
+fn cli_extract_skipped_destination_keeps_healthy_sibling_and_reports_partial_success() {
+    let temp = tempdir().unwrap();
+    let keyfile = temp.path().join("key.hex");
+    let first = temp.path().join("a-skipped.txt");
+    let second = temp.path().join("b-healthy.txt");
+    let archive = temp.path().join("sample.tzap");
+    let output = temp.path().join("out");
+
+    fs::write(&keyfile, KEY_HEX).unwrap();
+    fs::write(&first, b"destination conflict\n").unwrap();
+    fs::write(&second, b"healthy sibling survives\n").unwrap();
+
+    Command::cargo_bin("tzap")
+        .unwrap()
+        .args(["create", "--keyfile", keyfile.to_str().unwrap(), "-o", archive.to_str().unwrap(), first.to_str().unwrap(), second.to_str().unwrap()])
+        .assert()
+        .success();
+
+    fs::create_dir(&output).unwrap();
+    fs::write(output.join("a-skipped.txt"), b"keep existing file\n").unwrap();
+
+    Command::cargo_bin("tzap")
+        .unwrap()
+        .args(["extract", "--keyfile", keyfile.to_str().unwrap(), "-C", output.to_str().unwrap(), archive.to_str().unwrap()])
+        .assert()
+        .code(4)
+        .stderr(predicate::str::contains("warning: skipped a-skipped.txt during destination"));
+
+    assert_eq!(fs::read(output.join("a-skipped.txt")).unwrap(), b"keep existing file\n");
+    assert_eq!(fs::read(output.join("b-healthy.txt")).unwrap(), b"healthy sibling survives\n");
 }
 
 #[test]

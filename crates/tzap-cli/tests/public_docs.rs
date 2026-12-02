@@ -62,6 +62,40 @@ fn readme_has_exit_code_and_platform_sections() {
 }
 
 #[test]
+fn best_effort_policy_maps_all_seventeen_areas_to_tests() {
+    let policy = read_workspace_file("public-docs/tzap-best-effort-policy.md");
+    let rust_tests = [
+        "crates/tzap-cli/src/tests.rs",
+        "crates/tzap-cli/tests/cli/create.rs",
+        "crates/tzap-cli/tests/cli/errors.rs",
+        "crates/tzap-cli/tests/cli/extract.rs",
+        "crates/tzap-cli/tests/cli/keywrap.rs",
+        "crates/tzap-cli/tests/cli/main.rs",
+        "crates/tzap-cli/tests/cli/verify.rs",
+        "crates/tzap-core/src/portable_capture.rs",
+        "crates/tzap-core/src/reader/tests.rs",
+        "crates/tzap-core/src/tar_model/tests.rs",
+        "crates/tzap-core/src/writer/tests.rs",
+    ]
+    .into_iter()
+    .map(read_workspace_file)
+    .collect::<Vec<_>>()
+    .join("\n");
+
+    assert!(policy.contains("## Test coverage for the 17 areas"));
+    let coverage = policy.split("## Test coverage for the 17 areas").nth(1).unwrap();
+    for area in 1..=17 {
+        let prefix = format!("| {area} | ");
+        let row = coverage.lines().find(|line| line.starts_with(&prefix)).unwrap_or_else(|| panic!("policy area {area} has no test mapping"));
+        let references = row.split('`').skip(1).step_by(2).collect::<Vec<_>>();
+        assert!(!references.is_empty(), "policy area {area} must name its test coverage: {row}");
+        for test in references {
+            assert!(rust_tests.contains(&format!("fn {test}(")), "policy area {area} refers to missing test {test}");
+        }
+    }
+}
+
+#[test]
 fn public_reference_file_exists_and_covers_commands() {
     let reference = read_workspace_file("public-docs/tzap-cli-reference.md");
     let boundaries = read_workspace_file("public-docs/tzap-operational-boundaries.md");
