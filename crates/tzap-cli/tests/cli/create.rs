@@ -1346,6 +1346,16 @@ fn cli_create_x509_signed_archive_and_verify_certificate_details() {
     assert!(value["root_auth"]["chain_validation_time_unix_seconds"].is_number());
     assert_eq!(value["root_auth"]["trust_anchor_subject"], "CN=Acme Test Root CA");
 
+    let (untrusted_root_cert, _) = test_ca_cert("Untrusted Test Root CA");
+    let untrusted_root = temp.path().join("untrusted-root-ca.pem");
+    fs::write(&untrusted_root, untrusted_root_cert.to_pem().unwrap()).unwrap();
+    Command::cargo_bin("tzap")
+        .unwrap()
+        .args(["verify", "--public-no-key", "--trusted-ca-cert", untrusted_root.to_str().unwrap(), archive.to_str().unwrap()])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("failed to verify public RootAuth").and(predicate::str::contains("unable to get local issuer certificate")));
+
     Command::cargo_bin("tzap")
         .unwrap()
         .args(["verify", "--public-no-key", "--trusted-ca-cert", root_ca.to_str().unwrap(), archive.to_str().unwrap()])
