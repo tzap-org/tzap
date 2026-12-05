@@ -1,6 +1,17 @@
 # Changelog
 
-## Unreleased
+## 0.3.2 - 2026-12-05
+
+- Adds best-effort archive processing with per-entry outcomes and partial-run
+  summaries when individual sources or metadata cannot be processed.
+- Expands portable and native metadata handling, including ACL preservation,
+  optional timestamps, and Windows reparse-directory and EFS source handling.
+- Improves Windows junction diagnostics, archive-writer progress reporting,
+  and coverage for public RootAuth verification.
+- Fixes source-open failures during planning being treated as if output had
+  already started, allowing safe recovery with non-restartable sinks. Adds
+  regression coverage for failures both before and after output begins.
+- Refreshes pinned dependency locks.
 
 ## 0.3.1 - 2026-12-01
 

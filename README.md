@@ -3,6 +3,7 @@
 [![CI](https://github.com/tzap-org/tzap/actions/workflows/ci.yml/badge.svg)](https://github.com/tzap-org/tzap/actions/workflows/ci.yml)
 [![Release](https://github.com/tzap-org/tzap/actions/workflows/release.yml/badge.svg)](https://github.com/tzap-org/tzap/actions/workflows/release.yml)
 [![Release version](https://img.shields.io/github/v/release/tzap-org/tzap?label=release)](https://github.com/tzap-org/tzap/releases)
+[![Crates.io](https://img.shields.io/crates/v/tzap)](https://crates.io/crates/tzap)
 [![Downloads](https://img.shields.io/github/downloads/tzap-org/tzap/total)](https://github.com/tzap-org/tzap/releases)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
@@ -87,8 +88,8 @@ printf '%s\n' "$TZAP_PASSPHRASE" | \
   tzap extract --password-stdin --stdout backup.tzap project/readme.txt
 ```
 
-Homebrew, GitHub release assets, and source builds are covered in the
-[installation guide](public-docs/tzap-installation.md).
+Homebrew, crates.io, GitHub release assets, and source builds are covered in
+the [installation guide](public-docs/tzap-installation.md).
 
 ## Recovery in plain English
 
