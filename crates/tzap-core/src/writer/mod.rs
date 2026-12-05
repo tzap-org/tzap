@@ -1756,7 +1756,7 @@ impl<O: ArchiveWriteSink> StreamingArchiveWriter<'_, O> {
         let mut member = member;
         member.file_entry_flags = file_entry_flags;
         member.metadata_omissions = metadata_omissions;
-        let mut reader = StreamingMemberReader::from_source(source, &member.portable_metadata, layout, source_payload_size)?;
+        let mut reader = StreamingMemberReader::from_source(source, &member.portable_metadata, layout, source_payload_size, true)?;
         self.write_prebuilt_member(member, &mut reader, member_group_size)
     }
 

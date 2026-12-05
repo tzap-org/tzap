@@ -226,7 +226,7 @@ pub(crate) fn plan_payload_stream<S: RegularFileSource>(
         let metadata_omissions = layout.metadata_omissions.clone();
         let member_start = tar_total_size;
         let member_group_size = primary_member_layout_size(&layout, source_payload_size)?;
-        let mut reader = StreamingMemberReader::from_source(file, &portable_metadata, layout, source_payload_size)?;
+        let mut reader = StreamingMemberReader::from_source(file, &portable_metadata, layout, source_payload_size, false)?;
         tar_members.push(TarMember {
             path,
             entry_kind,

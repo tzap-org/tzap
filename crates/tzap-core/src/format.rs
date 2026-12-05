@@ -92,9 +92,9 @@ impl ArchiveWriteError {
         std::io::Error::other(CancelledSourceRead)
     }
 
-    pub fn source_open(archive_path: &str, error: Self) -> Self {
+    pub fn source_open(archive_path: &str, error: Self, output_started: bool) -> Self {
         match error {
-            Self::Io(source) => Self::SourceFailure { archive_path: archive_path.to_owned(), stage: SourceFailureStage::Open, output_started: true, source },
+            Self::Io(source) => Self::SourceFailure { archive_path: archive_path.to_owned(), stage: SourceFailureStage::Open, output_started, source },
             other => other,
         }
     }

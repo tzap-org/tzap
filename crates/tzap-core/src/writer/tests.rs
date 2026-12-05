@@ -2250,6 +2250,78 @@ fn source_failures_skip_only_the_member_and_replan() {
 }
 
 #[test]
+fn source_open_failure_before_output_is_retried_for_non_restartable_sink() {
+    use crate::format::{ArchiveEntryDisposition, ArchiveEntryStage};
+
+    let key = MasterKey::from_raw_key(&[33u8; 32]).unwrap();
+    let files = [
+        BestEffortTestSource { path: "open-fails", fail_open: true, fail_after_bytes: None },
+        BestEffortTestSource { path: "healthy", fail_open: false, fail_after_bytes: None },
+    ];
+    let options = WriterOptions { stripe_width: 1, volume_loss_tolerance: 0, bit_rot_buffer_pct: 0, ..WriterOptions::default() };
+    let mut sink = FailingArchiveSink::new(usize::MAX);
+
+    let summary = write_archive_sources_to_sink(&files, &key, options, None, &KdfParams::Raw, None, None, &mut sink)
+        .expect("a source-open failure during planning must be recoverable before a non-restartable sink is touched");
+
+    assert_eq!(sink.begin_calls, 1, "only the successful retry should initialize the sink");
+    assert_eq!(summary.operation_outcome, OperationOutcome::Partial);
+    assert_eq!(summary.entry_outcomes.len(), 1);
+    assert_eq!(summary.entry_outcomes[0].archive_path, "open-fails");
+    assert_eq!(summary.entry_outcomes[0].stage, ArchiveEntryStage::SourceOpen);
+    assert_eq!(summary.entry_outcomes[0].disposition, ArchiveEntryDisposition::Skipped);
+    let archive = open_archive(&sink.volumes[0], &key).unwrap();
+    archive.verify_content().unwrap();
+    assert_eq!(archive.list_files().unwrap().iter().map(|entry| entry.path.as_str()).collect::<Vec<_>>(), ["healthy"]);
+}
+
+struct FailsOnSecondOpenSource {
+    opens: std::cell::Cell<usize>,
+}
+
+impl RegularFileSource for FailsOnSecondOpenSource {
+    fn archive_path(&self) -> &str {
+        "changes-between-planning-and-emission"
+    }
+
+    fn file_data_size(&self) -> u64 {
+        32
+    }
+
+    fn mode(&self) -> u32 {
+        0o644
+    }
+
+    fn mtime(&self) -> ArchiveTimestamp {
+        ArchiveTimestamp::UNIX_EPOCH
+    }
+
+    fn open(&self) -> Result<Box<dyn Read + '_>, ArchiveWriteError> {
+        let open_number = self.opens.get() + 1;
+        self.opens.set(open_number);
+        if open_number == 2 {
+            return Err(ArchiveWriteError::Io(io::Error::other("source disappeared before emission")));
+        }
+        Ok(Box::new(Cursor::new(vec![b'x'; 32])))
+    }
+}
+
+#[test]
+fn source_open_failure_after_output_starts_is_not_retried_for_non_restartable_sink() {
+    let key = MasterKey::from_raw_key(&[34u8; 32]).unwrap();
+    let files = [FailsOnSecondOpenSource { opens: std::cell::Cell::new(0) }];
+    let options = WriterOptions { stripe_width: 1, volume_loss_tolerance: 0, bit_rot_buffer_pct: 0, ..WriterOptions::default() };
+    let mut sink = FailingArchiveSink::new(usize::MAX);
+
+    let error = write_archive_sources_to_sink(&files, &key, options, None, &KdfParams::Raw, None, None, &mut sink)
+        .expect_err("a non-restartable sink must not receive a retry after emission has begun");
+
+    assert!(matches!(error, ArchiveWriteError::SourceFailure { output_started: true, .. }));
+    assert_eq!(sink.begin_calls, 1);
+    assert!(sink.writes_seen > 0, "the failure must occur after archive output starts");
+}
+
+#[test]
 fn cancellation_from_archive_sink_stops_writing_and_returns_cancelled() {
     struct CancellingSink {
         writes_seen: usize,

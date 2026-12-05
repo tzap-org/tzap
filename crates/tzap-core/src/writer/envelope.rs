@@ -158,7 +158,7 @@ where
         if actual_member_group_size != member.tar_member_group_size {
             return Err(FormatError::WriterInvariant("streamed auxiliary layout changed between planning and emission").into());
         }
-        let mut reader = StreamingMemberReader::from_source(file, &member.portable_metadata, layout, source_payload_size)?;
+        let mut reader = StreamingMemberReader::from_source(file, &member.portable_metadata, layout, source_payload_size, true)?;
         let mut member_offset = 0u64;
         while member_offset < member.tar_member_group_size {
             let remaining = member.tar_member_group_size - member_offset;
@@ -2077,6 +2077,7 @@ impl<'a> StreamingMemberReader<'a> {
         metadata: &PortableFileMetadata,
         layout: PrimaryMemberLayout,
         primary_size: u64,
+        output_started: bool,
     ) -> Result<Self, ArchiveWriteError> {
         let mut sections = Vec::with_capacity(layout.auxiliary.len() * 2 + 2);
         for auxiliary in layout.auxiliary {
@@ -2087,7 +2088,8 @@ impl<'a> StreamingMemberReader<'a> {
                 .get(auxiliary.source_ordinal)
                 .ok_or(FormatError::WriterInvariant("planned auxiliary source ordinal is missing"))?;
             if record.is_streamed() {
-                let reader = source.open_auxiliary(auxiliary.source_ordinal).map_err(|error| source_open_error(source.archive_path(), error))?;
+                let reader =
+                    source.open_auxiliary(auxiliary.source_ordinal).map_err(|error| source_open_error(source.archive_path(), error, output_started))?;
                 sections.push(StreamingMemberSection::payload(reader, auxiliary.stored_size, Some(auxiliary.sha256)));
             } else {
                 sections.push(StreamingMemberSection::payload(Box::new(Cursor::new(record.payload.clone())), auxiliary.stored_size, Some(auxiliary.sha256)));
@@ -2097,7 +2099,7 @@ impl<'a> StreamingMemberReader<'a> {
             }
         }
         sections.push(StreamingMemberSection::bytes(layout.primary));
-        let reader = source.open().map_err(|error| source_open_error(source.archive_path(), error))?;
+        let reader = source.open().map_err(|error| source_open_error(source.archive_path(), error, output_started))?;
         sections.push(StreamingMemberSection::payload(reader, primary_size, None));
         Ok(Self { sections, section_index: 0, pushback: Vec::new() })
     }
@@ -2116,8 +2118,8 @@ impl<'a> StreamingMemberReader<'a> {
     }
 }
 
-fn source_open_error(archive_path: &str, error: ArchiveWriteError) -> ArchiveWriteError {
-    ArchiveWriteError::source_open(archive_path, error)
+fn source_open_error(archive_path: &str, error: ArchiveWriteError, output_started: bool) -> ArchiveWriteError {
+    ArchiveWriteError::source_open(archive_path, error, output_started)
 }
 
 impl Read for StreamingMemberReader<'_> {
