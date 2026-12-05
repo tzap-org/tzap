@@ -79,7 +79,19 @@ pub enum ArchiveWriteError {
     Io(#[source] std::io::Error),
 }
 
+#[derive(Debug, Error)]
+#[error("archive source read was cancelled")]
+struct CancelledSourceRead;
+
 impl ArchiveWriteError {
+    /// Builds the marker I/O error that source readers return when their
+    /// cancellation token is set. `source_read` converts it to `Cancelled`
+    /// rather than treating cancellation as an entry failure and retrying the
+    /// archive without that entry.
+    pub fn cancelled_source_read() -> std::io::Error {
+        std::io::Error::other(CancelledSourceRead)
+    }
+
     pub fn source_open(archive_path: &str, error: Self) -> Self {
         match error {
             Self::Io(source) => Self::SourceFailure { archive_path: archive_path.to_owned(), stage: SourceFailureStage::Open, output_started: true, source },
@@ -88,7 +100,11 @@ impl ArchiveWriteError {
     }
 
     pub fn source_read(archive_path: &str, source: std::io::Error, output_started: bool) -> Self {
-        Self::SourceFailure { archive_path: archive_path.to_owned(), stage: SourceFailureStage::Read, output_started, source }
+        if source.get_ref().is_some_and(|error| error.downcast_ref::<CancelledSourceRead>().is_some()) {
+            Self::Cancelled
+        } else {
+            Self::SourceFailure { archive_path: archive_path.to_owned(), stage: SourceFailureStage::Read, output_started, source }
+        }
     }
 }
 

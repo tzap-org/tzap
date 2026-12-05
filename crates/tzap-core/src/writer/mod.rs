@@ -579,37 +579,53 @@ pub enum ArchiveWritePhase {
 /// Automatic volume-size replanning may start `PlanningPayload` and
 /// `PlanningMetadata` more than once. Each call to
 /// [`ArchiveWriteProgressSink::phase_started`] begins a new phase occurrence;
-/// within that occurrence, one archive member reports at most its primary
-/// source bytes plus its declared streamed auxiliary payload bytes.
+/// phase and byte callbacks are delivered as the writer reaches them, so hosts
+/// can display progress during long planning passes. Within one occurrence,
+/// one archive member reports at most its primary source bytes plus its
+/// declared streamed auxiliary payload bytes.
 pub trait ArchiveWriteProgressSink {
     /// Reports that the writer entered a new creation phase.
     fn phase_started(&mut self, phase: ArchiveWritePhase);
 
     /// Reports source bytes consumed within one specific writer phase.
     fn source_bytes_read(&mut self, phase: ArchiveWritePhase, archive_path: &str, bytes: u64);
+
+    /// Reports when the writer reads the source metadata used to wrap progress
+    /// tracking around a file. This preparation happens before the first
+    /// `phase_started` callback, so hosts may use it to diagnose a quiet writer.
+    fn source_metadata_clone_started(&mut self, _archive_path: &str) {}
+
+    /// Reports the completion of a source metadata read used by progress tracking.
+    fn source_metadata_clone_finished(&mut self, _archive_path: &str, _elapsed_millis: u64) {}
+    fn source_metadata_clone_finished_with_bytes(&mut self, archive_path: &str, _source_bytes: u64, elapsed_millis: u64) {
+        self.source_metadata_clone_finished(archive_path, elapsed_millis);
+    }
+
+    /// Reports the source-entry and logical-byte totals before metadata is prepared.
+    fn source_progress_sources_started(&mut self, _source_count: usize, _source_bytes: u64) {}
+
+    /// Reports that all source wrappers for progress tracking were prepared.
+    fn source_progress_sources_prepared(&mut self, _source_count: usize) {}
+
+    /// Reports internal setup boundaries before the first writer phase.
+    fn writer_setup_stage(&mut self, _stage: &'static str) {}
 }
 
 pub(crate) struct SourceProgressState<'a> {
     sink: &'a mut dyn ArchiveWriteProgressSink,
     active_phase: Option<ArchiveWritePhase>,
     phase_reported_by_path: BTreeMap<String, u64>,
-    pending: Vec<PendingSourceProgress>,
-}
-
-enum PendingSourceProgress {
-    Phase(ArchiveWritePhase),
-    Bytes(ArchiveWritePhase, String, u64),
 }
 
 impl<'a> SourceProgressState<'a> {
     pub fn new(sink: &'a mut dyn ArchiveWriteProgressSink) -> Self {
-        Self { sink, active_phase: None, phase_reported_by_path: BTreeMap::new(), pending: Vec::new() }
+        Self { sink, active_phase: None, phase_reported_by_path: BTreeMap::new() }
     }
 
     pub fn start_phase(&mut self, phase: ArchiveWritePhase) {
         self.active_phase = Some(phase);
         self.phase_reported_by_path.clear();
-        self.pending.push(PendingSourceProgress::Phase(phase));
+        self.sink.phase_started(phase);
     }
 
     pub fn record(&mut self, archive_path: &str, bytes: u64, file_data_size: u64) {
@@ -622,29 +638,7 @@ impl<'a> SourceProgressState<'a> {
             let delta = capped_next.saturating_sub(*phase_reported);
             if delta > 0 {
                 *phase_reported = capped_next;
-                self.pending.push(PendingSourceProgress::Bytes(phase, archive_path.to_owned(), delta));
-            }
-        }
-    }
-
-    pub fn discard_pending(&mut self) {
-        for event in self.pending.drain(..) {
-            if let PendingSourceProgress::Phase(phase) = event {
-                self.sink.phase_started(phase);
-            }
-        }
-    }
-
-    pub fn flush_pending(&mut self) {
-        // Volume sizing can discard one or more planning passes before the
-        // final layout is known. Keep phase events for visibility, but count
-        // planning bytes from only the final pass.
-        let final_planning_pass = self.pending.iter().rposition(|event| matches!(event, PendingSourceProgress::Phase(ArchiveWritePhase::PlanningPayload)));
-        for (index, event) in self.pending.drain(..).enumerate() {
-            match event {
-                PendingSourceProgress::Phase(phase) => self.sink.phase_started(phase),
-                PendingSourceProgress::Bytes(ArchiveWritePhase::PlanningPayload, _, _) if final_planning_pass.is_some_and(|start| index < start) => {}
-                PendingSourceProgress::Bytes(phase, path, bytes) => self.sink.source_bytes_read(phase, &path, bytes),
+                self.sink.source_bytes_read(phase, archive_path, delta);
             }
         }
     }
@@ -730,11 +724,20 @@ pub(crate) fn progress_sources<'a, S: RegularFileSource>(
     sink: &'a mut dyn ArchiveWriteProgressSink,
 ) -> (Vec<ProgressRegularFileSource<'a, S>>, SourceProgressHandle<'a>) {
     let state = Rc::new(RefCell::new(SourceProgressState::new(sink)));
+    let source_bytes = files.iter().fold(0u64, |total, file| total.saturating_add(file.file_data_size()));
+    state.borrow_mut().sink.source_progress_sources_started(files.len(), source_bytes);
     let sources = files
         .iter()
         .map(|inner| {
-            let source_bytes = inner
-                .portable_metadata()
+            state.borrow_mut().sink.source_metadata_clone_started(inner.archive_path());
+            let metadata_started = Instant::now();
+            let metadata = inner.portable_metadata();
+            state.borrow_mut().sink.source_metadata_clone_finished_with_bytes(
+                inner.archive_path(),
+                inner.file_data_size(),
+                u64::try_from(metadata_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            );
+            let source_bytes = metadata
                 .native
                 .auxiliary_records
                 .iter()
@@ -743,15 +746,11 @@ pub(crate) fn progress_sources<'a, S: RegularFileSource>(
             ProgressRegularFileSource { inner, source_bytes, state: Rc::clone(&state) }
         })
         .collect();
+    state.borrow_mut().sink.source_progress_sources_prepared(files.len());
     (sources, state)
 }
 
-pub(crate) fn write_archive_with_source_recovery<S, O, F>(
-    files: &[S],
-    sink: &mut O,
-    progress: Option<&SourceProgressHandle<'_>>,
-    mut write_attempt: F,
-) -> Result<WrittenArchiveSummary, ArchiveWriteError>
+pub(crate) fn write_archive_with_source_recovery<S, O, F>(files: &[S], sink: &mut O, mut write_attempt: F) -> Result<WrittenArchiveSummary, ArchiveWriteError>
 where
     S: RegularFileSource,
     O: ArchiveWriteSink,
@@ -765,28 +764,16 @@ where
             Ok(mut summary) => {
                 summary.entry_outcomes.extend(outcomes);
                 summary.operation_outcome = if summary.entry_outcomes.is_empty() { OperationOutcome::Complete } else { OperationOutcome::Partial };
-                if let Some(progress) = progress {
-                    progress.borrow_mut().flush_pending();
-                }
                 return Ok(summary);
             }
             Err(error) => {
                 let ArchiveWriteError::SourceFailure { archive_path, stage, output_started, source } = error else {
-                    if let Some(progress) = progress {
-                        progress.borrow_mut().discard_pending();
-                    }
                     return Err(error);
                 };
                 if output_started && !sink.can_restart_archive() {
-                    if let Some(progress) = progress {
-                        progress.borrow_mut().discard_pending();
-                    }
                     return Err(ArchiveWriteError::SourceFailure { archive_path, stage, output_started, source });
                 }
                 let Some(position) = remaining.iter().position(|&index| files[index].archive_path() == archive_path) else {
-                    if let Some(progress) = progress {
-                        progress.borrow_mut().discard_pending();
-                    }
                     return Err(ArchiveWriteError::SourceFailure { archive_path, stage, output_started, source });
                 };
                 remaining.remove(position);
@@ -800,9 +787,6 @@ where
                     cause: source.to_string(),
                     format_error: None,
                 });
-                if let Some(progress) = progress {
-                    progress.borrow_mut().discard_pending();
-                }
             }
         }
     }
@@ -1401,18 +1385,12 @@ where
     O: ArchiveWriteSink,
 {
     let (progress_files, progress_state) = progress_sources(files, progress);
-    let result = write_single_pass_archive_to_sink(master_key, options, kdf_params, root_auth, authenticator, None, sink, Some(&progress_state), |writer| {
+    write_single_pass_archive_to_sink(master_key, options, kdf_params, root_auth, authenticator, None, sink, Some(&progress_state), |writer| {
         for file in &progress_files {
             writer.write_regular_member_from_source(file)?;
         }
         Ok(())
-    });
-    if result.is_ok() {
-        progress_state.borrow_mut().flush_pending();
-    } else {
-        progress_state.borrow_mut().discard_pending();
-    }
-    result
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1560,7 +1538,7 @@ where
     O: ArchiveWriteSink,
 {
     let mut authenticator = authenticator;
-    write_archive_with_source_recovery(files, sink, progress, |attempt_files, sink| {
+    write_archive_with_source_recovery(files, sink, |attempt_files, sink| {
         write_archive_stream_attempt(
             attempt_files,
             master_key,
@@ -1594,6 +1572,7 @@ where
     O: ArchiveWriteSink,
 {
     let total_started = Instant::now();
+    report_writer_setup_stage(progress, "writerStreamEntered");
     validate_dictionary_inputs(files.is_empty(), dictionary)?;
     if let Some(root_auth) = root_auth {
         validate_root_auth_writer_config(root_auth)?;
@@ -1604,10 +1583,12 @@ where
     }
     let archive_uuid = requested_options.archive_uuid.unwrap_or_else(|| *Uuid::new_v4().as_bytes());
     let session_id = requested_options.session_id.unwrap_or_else(|| *Uuid::new_v4().as_bytes());
+    report_writer_setup_stage(progress, "writerIdentityPrepared");
     let mut accumulated_timings = WriterTimings::default();
 
     loop {
         let planned_options = plan_writer_options(requested_options)?;
+        report_writer_setup_stage(progress, "writerOptionsValidated");
         start_write_phase(progress, ArchiveWritePhase::PlanningPayload);
         let timed_plan =
             build_writer_plan(files, master_key, planned_options, dictionary, kdf_params, key_wrap_records, archive_uuid, session_id, root_auth, progress)?;
@@ -1625,6 +1606,12 @@ where
         summary.timings.add_assign(accumulated_timings);
         summary.timings.total = total_started.elapsed();
         return Ok(summary);
+    }
+}
+
+fn report_writer_setup_stage(progress: Option<&SourceProgressHandle<'_>>, stage: &'static str) {
+    if let Some(progress) = progress {
+        progress.borrow_mut().sink.writer_setup_stage(stage);
     }
 }
 

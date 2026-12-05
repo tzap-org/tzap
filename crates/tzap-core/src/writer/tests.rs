@@ -1972,6 +1972,33 @@ fn sink_writer_progress_reports_multi_pass_phases_and_phase_bytes() {
 }
 
 #[test]
+fn source_progress_publishes_phase_and_bytes_before_the_pass_finishes() {
+    #[derive(Default)]
+    struct SharedProgress(Rc<RefCell<Vec<String>>>);
+
+    impl ArchiveWriteProgressSink for SharedProgress {
+        fn phase_started(&mut self, phase: ArchiveWritePhase) {
+            self.0.borrow_mut().push(format!("phase:{phase:?}"));
+        }
+
+        fn source_bytes_read(&mut self, phase: ArchiveWritePhase, path: &str, bytes: u64) {
+            self.0.borrow_mut().push(format!("bytes:{phase:?}:{path}:{bytes}"));
+        }
+    }
+
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let mut sink = SharedProgress(Rc::clone(&events));
+    {
+        let mut progress = SourceProgressState::new(&mut sink);
+        progress.start_phase(ArchiveWritePhase::PlanningPayload);
+        assert_eq!(*events.borrow(), ["phase:PlanningPayload"]);
+
+        progress.record("first.bin", 4, 8);
+        assert_eq!(*events.borrow(), ["phase:PlanningPayload", "bytes:PlanningPayload:first.bin:4"]);
+    }
+}
+
+#[test]
 fn sink_writer_progress_reports_each_volume_size_replanning_attempt() {
     let file_size = 64 * 1024;
     let mut contents = Vec::with_capacity(file_size);
@@ -2003,7 +2030,7 @@ fn sink_writer_progress_reports_each_volume_size_replanning_attempt() {
         assert_eq!(*phases, [ArchiveWritePhase::PlanningPayload, ArchiveWritePhase::PlanningMetadata,]);
     }
     assert_eq!(&progress.phases[planning_attempts * 2..], [ArchiveWritePhase::EmittingPayload, ArchiveWritePhase::EmittingMetadata,]);
-    assert_eq!(progress.bytes_for(ArchiveWritePhase::PlanningPayload), file_size as u64, "discarded planning attempts must not count source bytes");
+    assert_eq!(progress.bytes_for(ArchiveWritePhase::PlanningPayload), file_size as u64, "the current planning pass reports its own source bytes");
     assert_eq!(progress.bytes_for(ArchiveWritePhase::EmittingPayload), file_size as u64,);
 }
 
@@ -2069,6 +2096,7 @@ impl RecordingWriteProgress {
 impl ArchiveWriteProgressSink for RecordingWriteProgress {
     fn phase_started(&mut self, phase: ArchiveWritePhase) {
         self.phases.push(phase);
+        self.phase_bytes.insert(phase, 0);
     }
 
     fn source_bytes_read(&mut self, phase: ArchiveWritePhase, _archive_path: &str, bytes: u64) {
@@ -2249,6 +2277,21 @@ fn cancellation_from_archive_sink_stops_writing_and_returns_cancelled() {
 
     assert!(matches!(result, Err(ArchiveWriteError::Cancelled)));
     assert_eq!(sink.writes_seen, 1, "the writer must stop after the sink reports cancellation");
+}
+
+#[test]
+fn cancellation_from_source_read_is_not_retried_as_a_failed_entry() {
+    let files = [BestEffortTestSource { path: "cancelled", fail_open: false, fail_after_bytes: None }];
+    let mut sink = MemoryArchiveSink::default();
+    let mut attempts = 0;
+
+    let result = write_archive_with_source_recovery(&files, &mut sink, |_attempt_files, _sink| {
+        attempts += 1;
+        Err(ArchiveWriteError::source_read("cancelled", ArchiveWriteError::cancelled_source_read(), true))
+    });
+
+    assert!(matches!(result, Err(ArchiveWriteError::Cancelled)));
+    assert_eq!(attempts, 1, "cancellation must stop instead of retrying without the cancelled entry");
 }
 
 /// A sink that fails on a chosen write, so the writer's behaviour on a mid-archive

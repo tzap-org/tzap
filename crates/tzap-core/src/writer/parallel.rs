@@ -109,7 +109,7 @@ where
     O: ArchiveWriteSink,
 {
     let mut authenticator = authenticator;
-    write_archive_with_source_recovery(files, sink, progress, |attempt_files, sink| {
+    write_archive_with_source_recovery(files, sink, |attempt_files, sink| {
         write_ordered_parallel_stream_archive_to_sink(
             master_key,
             options,
