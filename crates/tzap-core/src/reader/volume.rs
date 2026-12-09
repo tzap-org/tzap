@@ -1,7 +1,9 @@
 use super::*;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
+
+use thiserror::Error;
 
 use crate::crypto::{verify_integrity_tag, HmacDomain, KdfParams, MasterKey, Subkeys};
 use crate::format::{FormatError, MANIFEST_FOOTER_LEN, VOLUME_FORMAT_REV_45, VOLUME_HEADER_LEN, VOLUME_TRAILER_LEN};
@@ -11,9 +13,111 @@ use crate::root_auth::{
     root_auth_descriptor_digest_for_revision, signer_identity_digest, ArchiveRootInputs, DataBlockMerkleLeaf,
 };
 use crate::wire::{
-    compute_key_wrap_table_digest, BlockRecord, CryptoHeader, CryptoHeaderFixed, ExtensionTlv, KeyWrapTableV1, ManifestFooter, RootAuthFooterV1, VolumeHeader,
-    VolumeTrailer,
+    compute_key_wrap_table_digest, BlockRecord, CryptoHeader, CryptoHeaderFixed, KeyWrapTableV1, ManifestFooter, RootAuthFooterV1, VolumeHeader, VolumeTrailer,
 };
+
+/// Credentials for a seekable archive that does not use RecipientWrap.
+#[derive(Clone, Copy)]
+pub enum SeekableArchiveKey<'a> {
+    MasterKey(&'a MasterKey),
+    Passphrase(&'a str),
+    Unencrypted,
+}
+
+/// A supplied reader that could not be opened as a volume.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RejectedVolume {
+    /// Zero-based position in the supplied readers.
+    pub input_index: usize,
+    pub cause: FormatError,
+}
+
+/// The authenticated archive index of an input reader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpenedVolume {
+    /// Zero-based position in the supplied readers.
+    pub input_index: usize,
+    pub volume_index: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct VolumeOpenReport {
+    pub accepted: Vec<OpenedVolume>,
+    /// Logical volume indexes absent from the accepted volume set, when known.
+    pub missing_volume_indexes: Vec<u32>,
+    pub volume_loss_tolerance: u8,
+    pub rejected: Vec<RejectedVolume>,
+}
+
+impl VolumeOpenReport {
+    pub fn exceeds_tolerance(&self) -> bool {
+        self.missing_volume_indexes.len() > usize::from(self.volume_loss_tolerance)
+    }
+
+    pub(super) fn open_failure(&self) -> Option<FormatError> {
+        self.rejected
+            .iter()
+            .find(|volume| matches!(volume.cause, FormatError::HmacMismatch { structure: "CryptoHeader" }))
+            .or_else(|| {
+                self.rejected.iter().find(|volume| matches!(volume.cause, FormatError::KeyMaterialMismatch | FormatError::ArchiveKeySourceMismatch { .. }))
+            })
+            .or_else(|| self.rejected.first())
+            .map(|volume| volume.cause)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[non_exhaustive]
+pub enum SeekableOpenStage {
+    #[error("failed to open the volume set")]
+    VolumeSet,
+    #[error("failed to recover the index root")]
+    IndexRoot,
+    #[error("failed to recover the compression dictionary")]
+    Dictionary,
+}
+
+#[derive(Debug, Error)]
+#[error("{stage}")]
+pub struct SeekableOpenError {
+    pub stage: SeekableOpenStage,
+    #[source]
+    pub cause: FormatError,
+}
+
+impl From<FormatError> for SeekableOpenError {
+    fn from(cause: FormatError) -> Self {
+        Self { stage: SeekableOpenStage::VolumeSet, cause }
+    }
+}
+
+pub(super) fn seekable_key_resolver(key: SeekableArchiveKey<'_>) -> impl FnMut(&KdfParams) -> Result<MasterKey, FormatError> + '_ {
+    let mut derived_keys = HashMap::<KdfParams, MasterKey>::new();
+    // Bound aggregate work across unauthenticated headers. Allow one
+    // maximum-cost candidate and a retry with the terminal or sibling copy.
+    let mut remaining_work = 2 * u64::from(crate::format::READER_MAX_ARGON2ID_MEMORY_TIME_PRODUCT);
+    move |params| {
+        let passphrase = match key {
+            SeekableArchiveKey::MasterKey(key) => return Ok(key.clone()),
+            SeekableArchiveKey::Unencrypted if matches!(params, KdfParams::None) => return Ok(MasterKey([0; 32])),
+            SeekableArchiveKey::Unencrypted => return Err(FormatError::ArchiveKeySourceMismatch { archive_kdf: params.algorithm() }),
+            SeekableArchiveKey::Passphrase(passphrase) => passphrase,
+        };
+        let KdfParams::Argon2id { t_cost, m_cost_kib, .. } = params else {
+            return Err(FormatError::ArchiveKeySourceMismatch { archive_kdf: params.algorithm() });
+        };
+        match derived_keys.entry(params.clone()) {
+            std::collections::hash_map::Entry::Occupied(entry) => Ok(entry.get().clone()),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                remaining_work = remaining_work
+                    .checked_sub(u64::from(*t_cost) * u64::from(*m_cost_kib))
+                    .ok_or(FormatError::InvalidKdfParams("passphrase recovery KDF work exceeds reader limit"))?;
+                let key = MasterKey::derive_from_passphrase(params, passphrase)?;
+                Ok(entry.insert(key).clone())
+            }
+        }
+    }
+}
 
 #[derive(Debug)]
 pub(crate) struct ParsedSeekableVolume {
@@ -257,20 +361,8 @@ pub(crate) fn parse_open_prefix(bytes: &[u8], master_key: &MasterKey) -> Result<
     if matches!(parsed_crypto.kdf_params, KdfParams::RecipientWrap { .. }) {
         return Err(FormatError::KeyMaterialMismatch);
     }
-    let subkeys = subkeys_for_open(Some(master_key), parsed_crypto.fixed.aead_algo, &volume_header.archive_uuid, &volume_header.session_id)?;
-    verify_integrity_tag(
-        HmacDomain::CryptoHeader,
-        parsed_crypto.fixed.aead_algo,
-        volume_header.volume_format_rev,
-        Some(&subkeys.mac_key),
-        &volume_header.archive_uuid,
-        &volume_header.session_id,
-        parsed_crypto.hmac_covered_bytes,
-        &parsed_crypto.header_hmac,
-    )?;
-    parsed_crypto.validate_extension_semantics()?;
-    validate_seekable_supported_volume(&volume_header, &parsed_crypto.fixed, &parsed_crypto.extensions)?;
-    validate_crypto_class_parity_exactness(&parsed_crypto.fixed)?;
+    let subkeys = authenticate_crypto_header(&volume_header, &parsed_crypto, master_key)?;
+    validate_seekable_crypto_header(&volume_header, &parsed_crypto)?;
     let block_records_start = startup_block_records_start(&volume_header, &parsed_crypto.kdf_params, |start, length| {
         let start = to_usize(start, "KeyWrapTableV1")?;
         Ok(slice(bytes, start, length, "KeyWrapTableV1")?.to_vec())
@@ -307,12 +399,7 @@ where
     let crypto_len = volume_header.crypto_header_length as usize;
     let crypto_bytes = slice(bytes, crypto_start, crypto_len, "CryptoHeader")?;
     let parsed_crypto = CryptoHeader::parse(crypto_bytes, volume_header.crypto_header_length)?;
-    if !matches!(parsed_crypto.kdf_params, KdfParams::RecipientWrap { .. }) || !parsed_crypto.fixed.aead_algo.is_encrypted() {
-        return Err(FormatError::KeyMaterialMismatch);
-    }
-
-    validate_seekable_supported_volume(&volume_header, &parsed_crypto.fixed, &[])?;
-    validate_crypto_class_parity_exactness(&parsed_crypto.fixed)?;
+    validate_recipient_wrap_crypto_header(&volume_header, &parsed_crypto)?;
 
     let startup_key_wrap_table = startup_key_wrap_table(&volume_header, &parsed_crypto.kdf_params, |start, length| {
         let start = to_usize(start, "KeyWrapTableV1")?;
@@ -324,8 +411,7 @@ where
     let block_records_start = startup_key_wrap_table.block_records_start;
 
     let subkeys = recipient_wrap_subkeys_from_table(&volume_header, &parsed_crypto, &key_wrap_table, resolver)?;
-    parsed_crypto.validate_extension_semantics()?;
-    reject_unsupported_raw_stream_profile(&parsed_crypto.extensions)?;
+    validate_seekable_crypto_extensions(&parsed_crypto)?;
 
     let crypto_header = parsed_crypto.fixed.clone();
     Ok(ParsedOpenPrefix { volume_header, crypto_header, crypto_header_bytes: crypto_bytes.to_vec(), key_wrap_table_bytes, block_records_start, subkeys })
@@ -352,18 +438,7 @@ where
         for candidate in candidates {
             let master_key = MasterKey::from_raw_key(&candidate)?;
             let subkeys = subkeys_for_open(Some(&master_key), parsed_crypto.fixed.aead_algo, &volume_header.archive_uuid, &volume_header.session_id)?;
-            if verify_integrity_tag(
-                HmacDomain::CryptoHeader,
-                parsed_crypto.fixed.aead_algo,
-                volume_header.volume_format_rev,
-                Some(&subkeys.mac_key),
-                &volume_header.archive_uuid,
-                &volume_header.session_id,
-                parsed_crypto.hmac_covered_bytes,
-                &parsed_crypto.header_hmac,
-            )
-            .is_ok()
-            {
+            if verify_crypto_header_integrity(volume_header, parsed_crypto, &subkeys).is_ok() {
                 return Ok(subkeys);
             }
         }
@@ -435,46 +510,50 @@ pub(crate) fn finish_parse_seekable_volume(
 
 pub(crate) fn parse_seekable_read_at_volume(
     reader: Arc<dyn ArchiveReadAt>,
-    master_key: &MasterKey,
+    observed_len: u64,
+    resolve_key: &mut impl FnMut(&KdfParams) -> Result<MasterKey, FormatError>,
     options: ReaderOptions,
 ) -> Result<ParsedSeekableReadAtVolume, FormatError> {
-    let observed_len = reader.len()?;
-    if observed_len < (VOLUME_HEADER_LEN + VOLUME_TRAILER_LEN) as u64 {
-        return Err(FormatError::InvalidLength {
-            structure: "archive",
-            expected: VOLUME_HEADER_LEN + VOLUME_TRAILER_LEN,
-            actual: to_usize(observed_len, "archive")?,
-        });
-    }
-
-    let prefix = match parse_read_at_open_prefix(reader.as_ref(), master_key) {
-        Ok(prefix) => prefix,
-        Err(prefix_err) => {
-            if matches!(prefix_err, FormatError::UnsupportedVolumeFormatRevision { .. }) {
-                return Err(prefix_err);
-            }
-            return parse_seekable_read_at_volume_from_recovered_terminal(reader, observed_len, master_key, options).or(Err(prefix_err));
-        }
-    };
-    let physical_crypto_header_bytes = prefix.crypto_header_bytes.clone();
-    match parse_seekable_read_at_volume_with_prefix(reader.clone(), observed_len, prefix, options) {
-        Ok(parsed) => Ok(parsed),
-        Err(prefix_err) => match parse_seekable_read_at_volume_from_recovered_terminal(reader, observed_len, master_key, options) {
-            Ok(recovered) if recovered.crypto_header_bytes == physical_crypto_header_bytes => Ok(recovered),
-            Ok(_) | Err(_) => Err(prefix_err),
-        },
-    }
+    parse_seekable_volume_with_recovery(
+        reader,
+        observed_len,
+        resolve_key,
+        options,
+        parse_read_at_open_prefix,
+        parse_seekable_read_at_volume_from_recovered_terminal,
+        |error| matches!(error, FormatError::UnsupportedVolumeFormatRevision { .. }),
+    )
 }
 
 pub(crate) fn parse_seekable_read_at_volume_with_recipient_wrap_resolver<F>(
     reader: Arc<dyn ArchiveReadAt>,
+    observed_len: u64,
     resolver: &mut F,
     options: ReaderOptions,
 ) -> Result<ParsedSeekableReadAtVolume, FormatError>
 where
     F: FnMut(RecipientWrapRecordContext<'_>) -> Result<Vec<RecipientWrapCandidateMasterKey>, FormatError>,
 {
-    let observed_len = reader.len()?;
+    parse_seekable_volume_with_recovery(
+        reader,
+        observed_len,
+        resolver,
+        options,
+        parse_read_at_open_prefix_with_recipient_wrap_resolver,
+        parse_seekable_read_at_volume_with_recipient_wrap_resolver_from_recovered_terminal,
+        recipient_wrap_prefix_error_precludes_recovery,
+    )
+}
+
+fn parse_seekable_volume_with_recovery<C>(
+    reader: Arc<dyn ArchiveReadAt>,
+    observed_len: u64,
+    credentials: &mut C,
+    options: ReaderOptions,
+    parse_prefix: impl FnOnce(&dyn ArchiveReadAt, &mut C) -> Result<ParsedReadAtOpenPrefix, FormatError>,
+    recover: impl FnOnce(Arc<dyn ArchiveReadAt>, u64, &mut C, ReaderOptions) -> Result<ParsedSeekableReadAtVolume, FormatError>,
+    prefix_error_precludes_recovery: impl FnOnce(&FormatError) -> bool,
+) -> Result<ParsedSeekableReadAtVolume, FormatError> {
     if observed_len < (VOLUME_HEADER_LEN + VOLUME_TRAILER_LEN) as u64 {
         return Err(FormatError::InvalidLength {
             structure: "archive",
@@ -483,20 +562,19 @@ where
         });
     }
 
-    let prefix = match parse_read_at_open_prefix_with_recipient_wrap_resolver(reader.as_ref(), resolver) {
+    let prefix = match parse_prefix(reader.as_ref(), credentials) {
         Ok(prefix) => prefix,
         Err(prefix_err) => {
-            if recipient_wrap_prefix_error_precludes_recovery(&prefix_err) {
+            if prefix_error_precludes_recovery(&prefix_err) {
                 return Err(prefix_err);
             }
-            return parse_seekable_read_at_volume_with_recipient_wrap_resolver_from_recovered_terminal(reader, observed_len, resolver, options)
-                .or(Err(prefix_err));
+            return recover(reader, observed_len, credentials, options).or(Err(prefix_err));
         }
     };
     let physical_crypto_header_bytes = prefix.crypto_header_bytes.clone();
     match parse_seekable_read_at_volume_with_prefix(reader.clone(), observed_len, prefix, options) {
         Ok(parsed) => Ok(parsed),
-        Err(prefix_err) => match parse_seekable_read_at_volume_with_recipient_wrap_resolver_from_recovered_terminal(reader, observed_len, resolver, options) {
+        Err(prefix_err) => match recover(reader, observed_len, credentials, options) {
             Ok(recovered) if recovered.crypto_header_bytes == physical_crypto_header_bytes => Ok(recovered),
             Ok(_) | Err(_) => Err(prefix_err),
         },
@@ -537,14 +615,11 @@ pub(crate) fn parse_seekable_read_at_volume_with_prefix(
 pub(crate) fn parse_seekable_read_at_volume_from_recovered_terminal(
     reader: Arc<dyn ArchiveReadAt>,
     observed_len: u64,
-    master_key: &MasterKey,
+    resolve_key: &mut impl FnMut(&KdfParams) -> Result<MasterKey, FormatError>,
     options: ReaderOptions,
 ) -> Result<ParsedSeekableReadAtVolume, FormatError> {
-    let authority = locate_v45_terminal_authority_read_at(reader.as_ref(), observed_len, master_key, options)?;
+    let authority = locate_v45_terminal_authority_read_at(reader.as_ref(), observed_len, resolve_key, options)?;
     parse_volume_format_dispatch(&authority.volume_header)?;
-    if matches!(authority.kdf_params, KdfParams::RecipientWrap { .. }) {
-        return Err(FormatError::KeyMaterialMismatch);
-    }
     let block_records_start = startup_block_records_start(&authority.volume_header, &authority.kdf_params, |start, length| {
         read_at_vec(reader.as_ref(), start, length, "KeyWrapTableV1")
     })?;
@@ -582,31 +657,34 @@ where
     )
 }
 
-pub(crate) fn parse_read_at_open_prefix(reader: &dyn ArchiveReadAt, master_key: &MasterKey) -> Result<ParsedReadAtOpenPrefix, FormatError> {
+fn read_seekable_volume_header(reader: &dyn ArchiveReadAt) -> Result<VolumeHeader, FormatError> {
     let volume_header_bytes = read_at_vec(reader, 0, VOLUME_HEADER_LEN, "archive")?;
-    let volume_header = VolumeHeader::parse(&volume_header_bytes)?;
+    VolumeHeader::parse(&volume_header_bytes)
+}
+
+pub(super) fn discovery_header_hint(reader: &dyn ArchiveReadAt) -> Option<VolumeHeader> {
+    read_seekable_volume_header(reader).ok().or_else(|| {
+        let image = read_terminal_image_hint(reader, reader.len().ok()?)?;
+        VolumeHeader::parse(&image.region(1)?.bytes).ok()
+    })
+}
+
+fn read_at_open_headers(reader: &dyn ArchiveReadAt) -> Result<(VolumeHeader, Vec<u8>), FormatError> {
+    let volume_header = read_seekable_volume_header(reader)?;
     parse_volume_format_dispatch(&volume_header)?;
     let crypto_start = volume_header.crypto_header_offset as u64;
     let crypto_len = volume_header.crypto_header_length as u64;
     let crypto_bytes = read_at_vec(reader, crypto_start, to_usize(crypto_len, "CryptoHeader")?, "CryptoHeader")?;
+    Ok((volume_header, crypto_bytes))
+}
+
+fn parse_read_at_open_prefix(
+    reader: &dyn ArchiveReadAt,
+    resolve_key: &mut impl FnMut(&KdfParams) -> Result<MasterKey, FormatError>,
+) -> Result<ParsedReadAtOpenPrefix, FormatError> {
+    let (volume_header, crypto_bytes) = read_at_open_headers(reader)?;
     let parsed_crypto = CryptoHeader::parse(&crypto_bytes, volume_header.crypto_header_length)?;
-    if matches!(parsed_crypto.kdf_params, KdfParams::RecipientWrap { .. }) {
-        return Err(FormatError::KeyMaterialMismatch);
-    }
-    let subkeys = subkeys_for_open(Some(master_key), parsed_crypto.fixed.aead_algo, &volume_header.archive_uuid, &volume_header.session_id)?;
-    verify_integrity_tag(
-        HmacDomain::CryptoHeader,
-        parsed_crypto.fixed.aead_algo,
-        volume_header.volume_format_rev,
-        Some(&subkeys.mac_key),
-        &volume_header.archive_uuid,
-        &volume_header.session_id,
-        parsed_crypto.hmac_covered_bytes,
-        &parsed_crypto.header_hmac,
-    )?;
-    parsed_crypto.validate_extension_semantics()?;
-    validate_seekable_supported_volume(&volume_header, &parsed_crypto.fixed, &parsed_crypto.extensions)?;
-    validate_crypto_class_parity_exactness(&parsed_crypto.fixed)?;
+    let subkeys = open_seekable_crypto_header(&volume_header, &parsed_crypto, resolve_key)?;
     let block_records_start =
         startup_block_records_start(&volume_header, &parsed_crypto.kdf_params, |start, length| read_at_vec(reader, start, length, "KeyWrapTableV1"))?;
     let crypto_header = parsed_crypto.fixed.clone();
@@ -621,19 +699,9 @@ pub(crate) fn parse_read_at_open_prefix_with_recipient_wrap_resolver<F>(
 where
     F: FnMut(RecipientWrapRecordContext<'_>) -> Result<Vec<RecipientWrapCandidateMasterKey>, FormatError>,
 {
-    let volume_header_bytes = read_at_vec(reader, 0, VOLUME_HEADER_LEN, "archive")?;
-    let volume_header = VolumeHeader::parse(&volume_header_bytes)?;
-    parse_volume_format_dispatch(&volume_header)?;
-    let crypto_start = volume_header.crypto_header_offset as u64;
-    let crypto_len = volume_header.crypto_header_length as u64;
-    let crypto_bytes = read_at_vec(reader, crypto_start, to_usize(crypto_len, "CryptoHeader")?, "CryptoHeader")?;
+    let (volume_header, crypto_bytes) = read_at_open_headers(reader)?;
     let parsed_crypto = CryptoHeader::parse(&crypto_bytes, volume_header.crypto_header_length)?;
-    if !matches!(parsed_crypto.kdf_params, KdfParams::RecipientWrap { .. }) || !parsed_crypto.fixed.aead_algo.is_encrypted() {
-        return Err(FormatError::KeyMaterialMismatch);
-    }
-
-    validate_seekable_supported_volume(&volume_header, &parsed_crypto.fixed, &[])?;
-    validate_crypto_class_parity_exactness(&parsed_crypto.fixed)?;
+    validate_recipient_wrap_crypto_header(&volume_header, &parsed_crypto)?;
 
     let startup_key_wrap_table =
         startup_key_wrap_table(&volume_header, &parsed_crypto.kdf_params, |start, length| read_at_vec(reader, start, length, "KeyWrapTableV1"))?
@@ -643,8 +711,7 @@ where
     let block_records_start = startup_key_wrap_table.block_records_start;
 
     let subkeys = recipient_wrap_subkeys_from_table(&volume_header, &parsed_crypto, &key_wrap_table, resolver)?;
-    parsed_crypto.validate_extension_semantics()?;
-    reject_unsupported_raw_stream_profile(&parsed_crypto.extensions)?;
+    validate_seekable_crypto_extensions(&parsed_crypto)?;
 
     let crypto_header = parsed_crypto.fixed.clone();
     Ok(ParsedReadAtOpenPrefix { volume_header, crypto_header, crypto_header_bytes: crypto_bytes, key_wrap_table_bytes, block_records_start, subkeys })
@@ -832,16 +899,9 @@ pub fn public_no_key_inspect_footer(reader: &dyn ArchiveReadAt, options: ReaderO
             actual: to_usize(len, "archive length")?,
         });
     }
-    let volume_header_bytes = read_at_vec(reader, 0, VOLUME_HEADER_LEN, "archive")?;
-    let volume_header = VolumeHeader::parse(&volume_header_bytes)?;
-    parse_volume_format_dispatch(&volume_header)?;
-    let crypto_start = volume_header.crypto_header_offset as u64;
-    let crypto_len = volume_header.crypto_header_length as usize;
-    let crypto_bytes = read_at_vec(reader, crypto_start, crypto_len, "CryptoHeader")?;
+    let (volume_header, crypto_bytes) = read_at_open_headers(reader)?;
     let parsed_crypto = CryptoHeader::parse(&crypto_bytes, volume_header.crypto_header_length)?;
-    parsed_crypto.validate_extension_semantics()?;
-    validate_seekable_supported_volume(&volume_header, &parsed_crypto.fixed, &parsed_crypto.extensions)?;
-    validate_crypto_class_parity_exactness(&parsed_crypto.fixed)?;
+    validate_seekable_crypto_header(&volume_header, &parsed_crypto)?;
 
     let terminal = match locate_v45_public_terminal_read_at(reader, len, &volume_header, &parsed_crypto, options) {
         Ok(terminal) => terminal,
@@ -849,10 +909,8 @@ pub fn public_no_key_inspect_footer(reader: &dyn ArchiveReadAt, options: ReaderO
             // Distinguish an unsigned archive (root-auth flag clear) from a
             // corrupt one: the public terminal locators are present either
             // way, but the root-auth layout check fails for unsigned volumes.
-            if let Some(flags) = public_no_key_layout_flags(reader, len)? {
-                if flags & 0x0000_0001 == 0 {
-                    return Ok(PublicNoKeyFooterStatus::Unsigned);
-                }
+            if read_terminal_image_hint(reader, len).is_some_and(|image| image.layout_flags & 0x0000_0001 == 0) {
+                return Ok(PublicNoKeyFooterStatus::Unsigned);
             }
             return Err(err);
         }
@@ -882,9 +940,7 @@ pub(crate) fn parse_public_no_key_volume(bytes: &[u8], options: ReaderOptions) -
     let crypto_end = checked_add(crypto_start, crypto_len, "CryptoHeader")?;
     let crypto_bytes = slice(bytes, crypto_start, crypto_len, "CryptoHeader")?;
     let parsed_crypto = CryptoHeader::parse(crypto_bytes, volume_header.crypto_header_length)?;
-    parsed_crypto.validate_extension_semantics()?;
-    validate_seekable_supported_volume(&volume_header, &parsed_crypto.fixed, &parsed_crypto.extensions)?;
-    validate_crypto_class_parity_exactness(&parsed_crypto.fixed)?;
+    validate_seekable_crypto_header(&volume_header, &parsed_crypto)?;
 
     let terminal = locate_v45_public_terminal(bytes, &volume_header, &parsed_crypto, options)?;
     let block_records_start = match &parsed_crypto.kdf_params {
@@ -928,19 +984,12 @@ pub(crate) fn parse_public_no_key_volume_read_at(reader: &dyn ArchiveReadAt, opt
             actual: to_usize(len, "archive length")?,
         });
     }
-    let volume_header_bytes = read_at_vec(reader, 0, VOLUME_HEADER_LEN, "archive")?;
-    let volume_header = VolumeHeader::parse(&volume_header_bytes)?;
-    parse_volume_format_dispatch(&volume_header)?;
-    let crypto_start = volume_header.crypto_header_offset as u64;
-    let crypto_len = volume_header.crypto_header_length as usize;
-    let crypto_bytes = read_at_vec(reader, crypto_start, crypto_len, "CryptoHeader")?;
+    let (volume_header, crypto_bytes) = read_at_open_headers(reader)?;
     let parsed_crypto = CryptoHeader::parse(&crypto_bytes, volume_header.crypto_header_length)?;
-    parsed_crypto.validate_extension_semantics()?;
-    validate_seekable_supported_volume(&volume_header, &parsed_crypto.fixed, &parsed_crypto.extensions)?;
-    validate_crypto_class_parity_exactness(&parsed_crypto.fixed)?;
+    validate_seekable_crypto_header(&volume_header, &parsed_crypto)?;
 
     let terminal = locate_v45_public_terminal_read_at(reader, len, &volume_header, &parsed_crypto, options)?;
-    let crypto_end = checked_u64_add(crypto_start, crypto_len as u64, "CryptoHeader")?;
+    let crypto_end = checked_u64_add(volume_header.crypto_header_offset as u64, volume_header.crypto_header_length as u64, "CryptoHeader")?;
     let block_records_start = match &parsed_crypto.kdf_params {
         KdfParams::RecipientWrap { key_wrap_table_length, .. } => checked_u64_add(crypto_end, *key_wrap_table_length as u64, "KeyWrapTableV1")?,
         _ => crypto_end,
@@ -1140,16 +1189,65 @@ pub(crate) fn manifest_footer_copy_error_is_recoverable(error: &FormatError) -> 
     )
 }
 
-pub(crate) fn validate_seekable_supported_volume(
-    volume_header: &VolumeHeader,
-    crypto_header: &CryptoHeaderFixed,
-    extensions: &[ExtensionTlv<'_>],
-) -> Result<(), FormatError> {
-    reject_unsupported_raw_stream_profile(extensions)?;
+pub(super) fn validate_volume_stripe_width(volume_header: &VolumeHeader, crypto_header: &CryptoHeaderFixed) -> Result<(), FormatError> {
     if crypto_header.stripe_width != volume_header.stripe_width {
         return Err(FormatError::InvalidArchive("VolumeHeader and CryptoHeader stripe_width differ"));
     }
     Ok(())
+}
+
+pub(super) fn validate_seekable_crypto_extensions(crypto_header: &CryptoHeader<'_>) -> Result<(), FormatError> {
+    crypto_header.validate_extension_semantics()?;
+    reject_unsupported_raw_stream_profile(&crypto_header.extensions)
+}
+
+fn validate_seekable_crypto_header(volume_header: &VolumeHeader, crypto_header: &CryptoHeader<'_>) -> Result<(), FormatError> {
+    validate_seekable_crypto_extensions(crypto_header)?;
+    validate_volume_stripe_width(volume_header, &crypto_header.fixed)?;
+    validate_crypto_class_parity_exactness(&crypto_header.fixed)
+}
+
+pub(super) fn validate_recipient_wrap_crypto_header(volume_header: &VolumeHeader, header: &CryptoHeader<'_>) -> Result<(), FormatError> {
+    if !matches!(header.kdf_params, KdfParams::RecipientWrap { .. }) || !header.fixed.aead_algo.is_encrypted() {
+        return Err(FormatError::KeyMaterialMismatch);
+    }
+    validate_volume_stripe_width(volume_header, &header.fixed)?;
+    validate_crypto_class_parity_exactness(&header.fixed)
+}
+
+pub(super) fn open_seekable_crypto_header(
+    volume_header: &VolumeHeader,
+    crypto_header: &CryptoHeader<'_>,
+    resolve_key: &mut impl FnMut(&KdfParams) -> Result<MasterKey, FormatError>,
+) -> Result<Subkeys, FormatError> {
+    validate_volume_stripe_width(volume_header, &crypto_header.fixed)?;
+    let master_key = resolve_key(&crypto_header.kdf_params)?;
+    if matches!(crypto_header.kdf_params, KdfParams::RecipientWrap { .. }) {
+        return Err(FormatError::KeyMaterialMismatch);
+    }
+    let subkeys = authenticate_crypto_header(volume_header, crypto_header, &master_key)?;
+    validate_seekable_crypto_extensions(crypto_header)?;
+    validate_crypto_class_parity_exactness(&crypto_header.fixed)?;
+    Ok(subkeys)
+}
+
+pub(super) fn authenticate_crypto_header(volume_header: &VolumeHeader, header: &CryptoHeader<'_>, master_key: &MasterKey) -> Result<Subkeys, FormatError> {
+    let subkeys = subkeys_for_open(Some(master_key), header.fixed.aead_algo, &volume_header.archive_uuid, &volume_header.session_id)?;
+    verify_crypto_header_integrity(volume_header, header, &subkeys)?;
+    Ok(subkeys)
+}
+
+pub(super) fn verify_crypto_header_integrity(volume_header: &VolumeHeader, header: &CryptoHeader<'_>, subkeys: &Subkeys) -> Result<(), FormatError> {
+    verify_integrity_tag(
+        HmacDomain::CryptoHeader,
+        header.fixed.aead_algo,
+        volume_header.volume_format_rev,
+        Some(&subkeys.mac_key),
+        &volume_header.archive_uuid,
+        &volume_header.session_id,
+        header.hmac_covered_bytes,
+        &header.header_hmac,
+    )
 }
 
 pub(crate) fn validate_crypto_class_parity_exactness(crypto_header: &CryptoHeaderFixed) -> Result<(), FormatError> {
@@ -1203,6 +1301,14 @@ pub fn validate_volume_set_member_metadata(
     candidate_crypto_header: &CryptoHeaderFixed,
     candidate_crypto_header_bytes: &[u8],
 ) -> Result<(), FormatError> {
+    validate_volume_set_identity(first_volume_header, candidate_volume_header)?;
+    if candidate_crypto_header_bytes != first_crypto_header_bytes || candidate_crypto_header != first_crypto_header {
+        return Err(FormatError::InvalidArchive("CryptoHeader copies differ"));
+    }
+    Ok(())
+}
+
+pub(super) fn validate_volume_set_identity(first_volume_header: &VolumeHeader, candidate_volume_header: &VolumeHeader) -> Result<(), FormatError> {
     if candidate_volume_header.format_version != first_volume_header.format_version
         || candidate_volume_header.volume_format_rev != first_volume_header.volume_format_rev
     {
@@ -1210,9 +1316,6 @@ pub fn validate_volume_set_member_metadata(
     }
     if candidate_volume_header.archive_uuid != first_volume_header.archive_uuid || candidate_volume_header.session_id != first_volume_header.session_id {
         return Err(FormatError::InvalidArchive("mixed archive or session IDs in volume set"));
-    }
-    if candidate_crypto_header_bytes != first_crypto_header_bytes || candidate_crypto_header != first_crypto_header {
-        return Err(FormatError::InvalidArchive("CryptoHeader copies differ"));
     }
     Ok(())
 }

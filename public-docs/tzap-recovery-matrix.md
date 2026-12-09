@@ -28,7 +28,7 @@ strong, but it is still a budget.
 | --- | --- | --- |
 | Wrong passphrase or key | Fails clearly | Use the original passphrase or key file |
 | One missing volume with `--volume-loss-tolerance 1` | Recovers | Run `tzap verify` or `tzap extract` with the remaining volumes |
-| More missing volumes than the chosen tolerance | Fails clearly | Restore a missing volume from another copy |
+| More missing volumes than the chosen tolerance | Ordinary open fails. Salvage can recover entries if their metadata and payloads validate | Run `tzap extract --salvage` on the surviving encrypted volumes |
 | Random bit rot within `--bit-rot-buffer-pct` budget | Repairs, then authenticates | Run `tzap verify` after copying or before restoring |
 | Random bit rot beyond the budget | Fails clearly | Restore the archive or volume from another copy |
 | Corrupted file payload block within budget | Repairs the affected stored object | Verify before extracting important data |
@@ -82,6 +82,22 @@ This ordering is implemented in the core reader APIs used by ordinary
 key-holding `tzap list`, `tzap verify`, and `tzap extract`, so downstream
 projects that use those APIs get the same critical-metadata-first recovery
 behavior.
+
+## Salvage extraction
+
+`tzap extract --salvage` tries to recover entries from encrypted, seekable
+volume files even when whole-volume loss exceeds the configured tolerance. It
+uses the same authenticated startup metadata and per-object parity as ordinary
+extraction. The index root, required dictionary, and all file index shards
+must validate. After that, the reader validates each entry's payload before
+publishing it. It reports integrity, policy, and per-entry destination failures
+and continues with independent entries. The salvage
+result describes the extraction and does not verify the full archive.
+
+Downstream applications can use `tzap_core::SalvageArchive` with their existing
+`ArchiveReadAt` readers and master key, passphrase, or RecipientWrap resolver.
+The API provides volume diagnostics on both successful and failed opens.
+The extraction report includes the number of requested entries restored.
 
 ## Payload and metadata coverage
 

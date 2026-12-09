@@ -11,6 +11,7 @@ fn cli_extract_help_includes_examples_and_flags() {
     assert!(stdout.contains("--directory"));
     assert!(stdout.contains("--stdout"));
     assert!(stdout.contains("--dry-run"));
+    assert!(stdout.contains("--salvage"));
     assert!(stdout.contains("--overwrite"));
     assert!(stdout.contains("--fsync"));
     assert!(stdout.contains("--password"));
@@ -36,6 +37,72 @@ fn cli_extract_reads_unencrypted_archive_without_key_source() {
     Command::cargo_bin("tzap").unwrap().args(["extract", "-C", output.to_str().unwrap(), archive.to_str().unwrap()]).assert().success();
 
     assert_eq!(fs::read(output.join("sample.txt")).unwrap(), b"plaintext v45\n");
+}
+
+#[test]
+fn cli_extract_does_not_substitute_an_unrelated_discovered_archive() {
+    let temp = tempdir().unwrap();
+    let base = temp.path().join("backup.tzap");
+    let primary = numbered_volume_path(&base, 0);
+    let sibling = numbered_volume_path(&base, 1);
+    let input = temp.path().join("sample.txt");
+    let key = temp.path().join("key");
+    let other_key = temp.path().join("other-key");
+    let output = temp.path().join("out");
+    fs::write(&input, b"original contents").unwrap();
+    fs::write(&key, [0x5a; 32]).unwrap();
+    fs::write(&other_key, [0x6a; 32]).unwrap();
+    Command::cargo_bin("tzap").unwrap().args(["create", "--keyfile"]).arg(&key).arg("-o").arg(&primary).arg(&input).assert().success();
+    fs::write(&input, b"unrelated contents").unwrap();
+    Command::cargo_bin("tzap").unwrap().args(["create", "--no-encryption", "-o"]).arg(&sibling).arg(&input).assert().success();
+    Command::cargo_bin("tzap").unwrap().args(["extract", "-C"]).arg(&output).arg(&primary).assert().code(10).stderr(predicate::str::contains("wrong-key"));
+    assert!(!output.exists());
+
+    fs::remove_file(&sibling).unwrap();
+    Command::cargo_bin("tzap").unwrap().args(["create", "--keyfile"]).arg(&other_key).arg("-o").arg(&sibling).arg(&input).assert().success();
+    Command::cargo_bin("tzap")
+        .unwrap()
+        .args(["extract", "--salvage", "--keyfile"])
+        .arg(&other_key)
+        .arg("-C")
+        .arg(&output)
+        .arg(&primary)
+        .assert()
+        .code(10)
+        .stderr(predicate::str::contains("wrong-key"));
+    assert!(!output.exists());
+
+    let mut first_bytes = fs::read(&primary).unwrap();
+    first_bytes[0] ^= 1;
+    fs::write(&primary, first_bytes).unwrap();
+    Command::cargo_bin("tzap")
+        .unwrap()
+        .args(["extract", "--salvage", "--keyfile"])
+        .arg(&other_key)
+        .arg("-C")
+        .arg(&output)
+        .arg(&primary)
+        .assert()
+        .code(11)
+        .stderr(predicate::str::contains("corrupt-header"));
+    assert!(!output.exists());
+
+    fs::write(&primary, b"unreadable primary").unwrap();
+    for flags in [&[][..], &["--salvage"][..]] {
+        Command::cargo_bin("tzap")
+            .unwrap()
+            .arg("extract")
+            .args(flags)
+            .arg("--keyfile")
+            .arg(&other_key)
+            .arg("-C")
+            .arg(&output)
+            .arg(&primary)
+            .assert()
+            .code(11)
+            .stderr(predicate::str::contains("pass a known surviving volume"));
+        assert!(!output.exists());
+    }
 }
 
 #[test]
@@ -68,6 +135,130 @@ fn cli_extract_selected_hardlink_pulls_in_its_target() {
         .success();
     assert_eq!(fs::read(both.join("src/original.txt")).unwrap(), b"shared inode payload\n");
     assert_eq!(fs::read(both.join("src/alias.txt")).unwrap(), b"shared inode payload\n");
+}
+
+#[test]
+fn cli_extract_and_salvage_skip_hardlink_when_the_canonical_destination_is_refused() {
+    use tzap_core::open_seekable_archive;
+    use tzap_core::tar_model::TarEntryKind;
+
+    let temp = tempdir().unwrap();
+    let source = temp.path().join("src");
+    let archive = temp.path().join("links.tzap");
+    let key = temp.path().join("key");
+    fs::write(&key, [0x5a; 32]).unwrap();
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("original.txt"), b"authenticated archive payload").unwrap();
+    fs::hard_link(source.join("original.txt"), source.join("alias.txt")).unwrap();
+    Command::cargo_bin("tzap").unwrap().args(["create", "--keyfile"]).arg(&key).arg("-o").arg(&archive).arg(&source).assert().success();
+
+    let master_key = MasterKey::from_raw_key(&[0x5a; 32]).unwrap();
+    let index = open_seekable_archive(fs::File::open(&archive).unwrap(), &master_key).unwrap().list_index_entries().unwrap();
+    let alias = index.iter().find(|entry| entry.kind == TarEntryKind::Hardlink).unwrap();
+    let canonical = alias.link_target.as_deref().unwrap();
+    let existing = b"unrelated destination bytes";
+    for (name, flags, exit) in [("strict", &[][..], 4), ("salvage", &["--salvage"][..], 13)] {
+        let dest = temp.path().join(name);
+        let target = dest.join(canonical);
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(&target, existing).unwrap();
+
+        Command::cargo_bin("tzap")
+            .unwrap()
+            .arg("extract")
+            .args(flags)
+            .args(["--restore", "content", "--keyfile"])
+            .arg(&key)
+            .arg("-C")
+            .arg(&dest)
+            .arg(&archive)
+            .arg(&alias.path)
+            .assert()
+            .code(exit)
+            .stderr(predicate::str::contains("hardlink target was not restored"))
+            .stderr(predicate::str::contains("extracted 0 file(s)"));
+        assert_eq!(fs::read(&target).unwrap(), existing);
+        assert!(!dest.join(&alias.path).exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_salvage_reports_a_policy_skipped_symlink_without_counting_it_as_restored() {
+    let temp = tempdir().unwrap();
+    let link = temp.path().join("link");
+    let key = temp.path().join("key");
+    let archive = temp.path().join("link.tzap");
+    let dest = temp.path().join("out");
+    std::os::unix::fs::symlink("target", &link).unwrap();
+    fs::write(&key, [0x5a; 32]).unwrap();
+    Command::cargo_bin("tzap").unwrap().args(["create", "--keyfile"]).arg(&key).arg("-o").arg(&archive).arg(&link).assert().success();
+    Command::cargo_bin("tzap")
+        .unwrap()
+        .args(["extract", "--salvage", "--restore", "content", "--keyfile"])
+        .arg(&key)
+        .arg("-C")
+        .arg(&dest)
+        .arg(&archive)
+        .arg("link")
+        .assert()
+        .code(16)
+        .stderr(predicate::str::contains("symlink skipped by content restore policy"))
+        .stderr(predicate::str::contains("extracted 0 file(s)"))
+        .stderr(predicate::str::contains("salvage recovered no requested entries"));
+    assert_eq!(fs::read_dir(dest).unwrap().count(), 0);
+
+    let master_key = MasterKey::from_raw_key(&[0x5a; 32]).unwrap();
+    let opened = tzap_core::open_seekable_archive(fs::File::open(&archive).unwrap(), &master_key).unwrap();
+    let options = tzap_core::SafeExtractionOptions { restore_policy: tzap_core::RestorePolicy::Content, ..Default::default() };
+    assert!(opened.extract_file_to("missing", temp.path(), options).unwrap().is_none());
+    let diagnostics = opened.extract_file_to("link", temp.path(), options).unwrap().expect("policy-skipped entry should retain its diagnostics");
+    assert!(diagnostics.iter().any(|diagnostic| diagnostic.message == "symlink skipped by content restore policy"));
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_salvage_keeps_restoring_after_a_destination_write_failure() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let temp = tempdir().unwrap();
+    let source = temp.path().join("src");
+    let output = temp.path().join("out");
+    let blocked_dir = output.join("src/blocked");
+    let archive = temp.path().join("backup.tzap");
+    let key = temp.path().join("key");
+    fs::create_dir_all(source.join("blocked")).unwrap();
+    fs::create_dir_all(&blocked_dir).unwrap();
+    fs::write(&key, [0x5a; 32]).unwrap();
+    fs::write(source.join("blocked/bad.txt"), b"blocked destination").unwrap();
+    fs::write(source.join("good.txt"), b"healthy payload").unwrap();
+    symlink("good.txt", source.join("good-link")).unwrap();
+    Command::cargo_bin("tzap").unwrap().args(["create", "--keyfile"]).arg(&key).arg("-o").arg(&archive).arg(&source).assert().success();
+
+    fs::set_permissions(&blocked_dir, fs::Permissions::from_mode(0o555)).unwrap();
+    if fs::File::create(blocked_dir.join("probe")).is_ok() {
+        fs::set_permissions(&blocked_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        return; // Privileged test runs can write past the directory mode.
+    }
+    let salvage = |paths: &[&str]| {
+        Command::cargo_bin("tzap")
+            .unwrap()
+            .args(["extract", "--salvage", "--jobs", "1", "--keyfile"])
+            .arg(&key)
+            .arg("-C")
+            .arg(&output)
+            .arg(&archive)
+            .args(paths)
+            .assert()
+    };
+    let failed = salvage(&["src/blocked/bad.txt"]);
+    let partial = salvage(&[]);
+    fs::set_permissions(&blocked_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    failed.code(3).stderr(predicate::str::contains("io-error").and(predicate::str::contains("salvage recovered no requested entries")));
+    partial.code(4).stderr(predicate::str::contains("skipped src/blocked/bad.txt during destination"));
+    assert!(!blocked_dir.join("bad.txt").exists());
+    assert_eq!(fs::read(output.join("src/good.txt")).unwrap(), b"healthy payload");
+    assert_eq!(fs::read_link(output.join("src/good-link")).unwrap(), Path::new("good.txt"));
 }
 
 #[test]
@@ -720,6 +911,169 @@ fn cli_extract_recovers_when_one_volume_is_missing_but_tolerance_allows_it() {
         .success();
 
     assert_eq!(fs::read(output.join("payload.bin")).unwrap(), data);
+}
+
+#[test]
+fn cli_salvage_restores_only_intact_files_when_two_volumes_are_unusable() {
+    use tzap_core::writer::{write_archive, RegularFile, WriterOptions};
+
+    let temp = tempdir().unwrap();
+    let key_path = temp.path().join("key");
+    let key = MasterKey::from_raw_key(&[0x5a; 32]).unwrap();
+    fs::write(&key_path, [0x5a; 32]).unwrap();
+    let noise = |len: usize, mut state: u64| {
+        (0..len)
+            .map(|_| {
+                state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                (state >> 56) as u8
+            })
+            .collect::<Vec<_>>()
+    };
+    let good = noise(1500, 17);
+    let broken = noise(100_000, 42);
+    let options = WriterOptions {
+        stripe_width: 6,
+        volume_loss_tolerance: 1,
+        block_size: 4096,
+        chunk_size: 4096,
+        envelope_target_size: 32768,
+        jobs: 1,
+        ..WriterOptions::default()
+    };
+    let archive = write_archive(&[RegularFile::new("small.bin", &good), RegularFile::new("large.bin", &broken)], &key, options).unwrap();
+    let base = temp.path().join("multi.tzap");
+    let volume_paths: Vec<_> = archive
+        .volumes
+        .iter()
+        .enumerate()
+        .map(|(index, volume)| {
+            let path = numbered_volume_path(&base, index);
+            if index < 4 {
+                fs::write(&path, volume).unwrap();
+            }
+            path
+        })
+        .collect();
+    let volume = &volume_paths[0];
+    let strict_dest = temp.path().join("strict");
+    Command::cargo_bin("tzap")
+        .unwrap()
+        .args(["extract", "--keyfile"])
+        .arg(&key_path)
+        .arg("-C")
+        .arg(&strict_dest)
+        .arg(volume)
+        .assert()
+        .code(11)
+        .stderr(predicate::str::contains("missing-volume"));
+    Command::cargo_bin("tzap")
+        .unwrap()
+        .args(["verify", "--keyfile"])
+        .arg(&key_path)
+        .arg(volume)
+        .assert()
+        .code(11)
+        .stderr(predicate::str::contains("missing-volume"));
+    assert!(!strict_dest.exists());
+
+    for path in &volume_paths[4..] {
+        fs::write(path, b"unusable volume").unwrap();
+    }
+    let dest = temp.path().join("salvaged");
+    Command::cargo_bin("tzap")
+        .unwrap()
+        .args(["extract", "--salvage", "--restore", "content", "--keyfile"])
+        .arg(&key_path)
+        .arg("-C")
+        .arg(&dest)
+        .arg(volume)
+        .assert()
+        .code(4)
+        .stderr(predicate::str::contains("salvage skipped volume").and(predicate::str::contains("missing volume indexes [4, 5]")))
+        .stderr(predicate::str::contains("skipped large.bin"));
+    assert_eq!(fs::read(dest.join("small.bin")).unwrap(), good);
+    assert_eq!(fs::read_dir(&dest).unwrap().count(), 1);
+
+    let selected = temp.path().join("selected");
+    Command::cargo_bin("tzap")
+        .unwrap()
+        .args(["extract", "--salvage", "--restore", "content", "--keyfile"])
+        .arg(&key_path)
+        .arg("-C")
+        .arg(&selected)
+        .arg(volume)
+        .arg("small.bin")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("configured loss tolerance 1"));
+    assert_eq!(fs::read(selected.join("small.bin")).unwrap(), good);
+
+    let failed = temp.path().join("failed");
+    Command::cargo_bin("tzap")
+        .unwrap()
+        .args(["extract", "--salvage", "--restore", "content", "--keyfile"])
+        .arg(&key_path)
+        .arg("-C")
+        .arg(&failed)
+        .arg(volume)
+        .arg("large.bin")
+        .assert()
+        .code(11)
+        .stderr(predicate::str::contains("salvage recovered no requested entries"));
+    assert_eq!(fs::read_dir(&failed).unwrap().count(), 0);
+}
+
+#[test]
+fn cli_salvage_reports_missing_paths_and_restores_present_paths() {
+    let temp = tempdir().unwrap();
+    let (key, archive, _) = create_dash_boundary_archive(temp.path());
+    let salvage = |output: &Path, paths: &[&str]| {
+        Command::cargo_bin("tzap")
+            .unwrap()
+            .args(["extract", "--salvage", "--restore", "content", "--keyfile"])
+            .arg(&key)
+            .arg("-C")
+            .arg(output)
+            .arg(&archive)
+            .args(paths)
+            .assert()
+    };
+    let partial = temp.path().join("partial");
+    salvage(&partial, &["missing.txt", "hello.txt"]).code(4).stderr(predicate::str::contains("skipped missing.txt during select-entry"));
+    assert_eq!(fs::read(partial.join("hello.txt")).unwrap(), b"hello from dash archive\n");
+
+    let failed = temp.path().join("failed");
+    salvage(&failed, &["missing.txt"]).code(1).stderr(predicate::str::contains("missing-archive-path").and(predicate::str::contains("missing.txt")));
+    assert_eq!(fs::read_dir(failed).unwrap().count(), 0);
+}
+
+#[test]
+fn cli_salvage_rejects_plaintext_and_unsupported_output_modes() {
+    let temp = tempdir().unwrap();
+    let input = temp.path().join("sample.txt");
+    let archive = temp.path().join("plaintext.tzap");
+    let dest = temp.path().join("out");
+    fs::write(&input, b"plaintext sample").unwrap();
+    Command::cargo_bin("tzap").unwrap().args(["create", "--no-encryption", "-o"]).arg(&archive).arg(&input).assert().success();
+    Command::cargo_bin("tzap")
+        .unwrap()
+        .args(["extract", "--salvage", "-C"])
+        .arg(&dest)
+        .arg(&archive)
+        .assert()
+        .code(16)
+        .stderr(predicate::str::contains("salvage requires an encrypted archive"));
+    assert!(!dest.exists());
+
+    for option in ["--stdout", "--dry-run", "--bootstrap=sidecar"] {
+        Command::cargo_bin("tzap").unwrap().args(["extract", "--salvage", option]).arg(&archive).assert().code(2);
+    }
+    Command::cargo_bin("tzap")
+        .unwrap()
+        .args(["extract", "--salvage", "-"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("requires seekable archive files"));
 }
 
 #[test]

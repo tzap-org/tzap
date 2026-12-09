@@ -168,39 +168,39 @@ impl<'a> TarStreamFilesystemRestoreObserver<'a> {
 
 impl TarStreamObserver for TarStreamFilesystemRestoreObserver<'_> {
     fn on_auxiliary_start(&mut self, record: &AuxiliaryRecord) -> Result<bool, FormatError> {
-        self.handler.begin_auxiliary_payload(record).map_err(format_error_from_extract_error)
+        self.handler.begin_auxiliary_payload(record).map_err(ExtractError::into_format_error)
     }
 
     fn on_auxiliary_payload(&mut self, bytes: &[u8]) -> Result<(), FormatError> {
-        self.handler.write_auxiliary_payload(bytes).map_err(format_error_from_extract_error)
+        self.handler.write_auxiliary_payload(bytes).map_err(ExtractError::into_format_error)
     }
 
     fn on_auxiliary_complete(&mut self, record: &AuxiliaryRecord) -> Result<(), FormatError> {
-        self.handler.finish_auxiliary_payload(record).map_err(format_error_from_extract_error)
+        self.handler.finish_auxiliary_payload(record).map_err(ExtractError::into_format_error)
     }
 
     fn on_member_start(&mut self, member: &StreamedTarMemberMetadata) -> Result<(), FormatError> {
-        self.handler.on_member(member).map_err(format_error_from_extract_error)
+        self.handler.on_member(member).map_err(ExtractError::into_format_error)
     }
 
     fn on_regular_payload(&mut self, bytes: &[u8]) -> Result<(), FormatError> {
-        self.handler.write_regular_payload(bytes).map_err(format_error_from_extract_error)
+        self.handler.write_regular_payload(bytes).map_err(ExtractError::into_format_error)
     }
 
     fn on_sparse_layout(&mut self, logical_size: u64, extents: &[SparseExtent]) -> Result<bool, FormatError> {
-        self.handler.begin_sparse_payload(logical_size, extents).map_err(format_error_from_extract_error)
+        self.handler.begin_sparse_payload(logical_size, extents).map_err(ExtractError::into_format_error)
     }
 
     fn on_sparse_extent(&mut self, offset: u64, bytes: &[u8]) -> Result<(), FormatError> {
-        self.handler.write_sparse_extent(offset, bytes).map_err(format_error_from_extract_error)
+        self.handler.write_sparse_extent(offset, bytes).map_err(ExtractError::into_format_error)
     }
 
     fn on_sparse_complete(&mut self) -> Result<(), FormatError> {
-        self.handler.finish_sparse_payload().map_err(format_error_from_extract_error)
+        self.handler.finish_sparse_payload().map_err(ExtractError::into_format_error)
     }
 
     fn on_member_complete(&mut self, member: &StreamedTarMemberMetadata) -> Result<Vec<MetadataDiagnostic>, FormatError> {
-        self.handler.finish(member).map_err(format_error_from_extract_error)
+        self.handler.finish(member).map_err(ExtractError::into_format_error)
     }
 
     fn on_archive_complete(&mut self) -> Result<Vec<MetadataDiagnostic>, FormatError> {
@@ -470,12 +470,17 @@ pub(crate) struct StreamingMemberExpectation<'a> {
     pub max_path_length: u32,
 }
 
+pub(crate) enum StreamedEntryRestore {
+    Restored(Vec<MetadataDiagnostic>),
+    Skipped { reason: &'static str, diagnostics: Vec<MetadataDiagnostic> },
+}
+
 pub(crate) fn restore_streaming_tar_member_group<R>(
     root: &Path,
     expected: StreamingMemberExpectation<'_>,
     options: SafeExtractionOptions,
     reader: &mut R,
-) -> Result<Vec<MetadataDiagnostic>, ExtractError>
+) -> Result<StreamedEntryRestore, ExtractError>
 where
     R: TarMemberGroupReader,
 {
@@ -489,7 +494,11 @@ where
         expected.max_path_length,
         &mut handler,
     )?;
-    handler.finish(&member)
+    let diagnostics = handler.finish(&member)?;
+    Ok(match handler.skip_reason {
+        Some(reason) => StreamedEntryRestore::Skipped { reason, diagnostics },
+        None => StreamedEntryRestore::Restored(diagnostics),
+    })
 }
 
 fn stream_tar_member_group<R, H>(
@@ -688,6 +697,19 @@ where
     }
 }
 
+pub(crate) fn validate_restore_options(options: SafeExtractionOptions) -> Result<(), FormatError> {
+    if options.restore_policy == RestorePolicy::System && !options.system_authorized {
+        return Err(FormatError::ReaderUnsupported("system restore policy requires explicit caller authorization"));
+    }
+    Ok(())
+}
+
+struct MemberRestorePlan {
+    diagnostics: Vec<MetadataDiagnostic>,
+    primary_skip: Option<&'static str>,
+    restore_windows_reparse: bool,
+}
+
 pub(super) fn plan_restore(
     path: &[u8],
     metadata: &MemberMetadata,
@@ -695,9 +717,17 @@ pub(super) fn plan_restore(
     reparse_placeholder: bool,
     options: SafeExtractionOptions,
 ) -> Result<Vec<MetadataDiagnostic>, FormatError> {
-    if options.restore_policy == RestorePolicy::System && !options.system_authorized {
-        return Err(FormatError::ReaderUnsupported("system restore policy requires explicit caller authorization"));
-    }
+    Ok(plan_member_restore(path, metadata, kind, reparse_placeholder, options)?.diagnostics)
+}
+
+fn plan_member_restore(
+    path: &[u8],
+    metadata: &MemberMetadata,
+    kind: TarEntryKind,
+    reparse_placeholder: bool,
+    options: SafeExtractionOptions,
+) -> Result<MemberRestorePlan, FormatError> {
+    validate_restore_options(options)?;
 
     let mut diagnostics = Vec::new();
     if metadata.declaration.capture_status == CaptureStatus::Partial {
@@ -771,55 +801,35 @@ pub(super) fn plan_restore(
         }
     }
 
-    if options.restore_policy == RestorePolicy::Content && kind == TarEntryKind::Symlink {
-        diagnostics.push(
-            MetadataDiagnostic::new(
-                path,
-                "portable-v1",
-                "symlink",
-                MetadataOperation::Plan,
-                MetadataDiagnosticStatus::Skipped,
-                "symlink skipped by content restore policy",
-            )
-            .for_restore(options.restore_policy, 2),
-        );
-    }
-    if reparse_placeholder && !(cfg!(windows) && options.restore_policy == RestorePolicy::System && windows_reparse_metadata_supported(metadata)) {
-        diagnostics.push(
-            MetadataDiagnostic::new(
-                path,
-                "windows-backup-v1",
-                "reparse-data",
-                MetadataOperation::Plan,
-                MetadataDiagnosticStatus::Skipped,
-                if options.restore_policy == RestorePolicy::System {
-                    "reparse placeholder restoration is unsupported on this host"
-                } else {
-                    "reparse placeholder is outside the selected restore policy"
-                },
-            )
-            .for_restore(options.restore_policy, 3),
-        );
-    }
-    if matches!(kind, TarEntryKind::CharacterDevice | TarEntryKind::BlockDevice | TarEntryKind::Fifo)
-        && !(cfg!(any(target_os = "linux", target_os = "macos")) && options.restore_policy == RestorePolicy::System && options.system_authorized)
+    let restore_windows_reparse = cfg!(windows) && options.restore_policy == RestorePolicy::System && windows_reparse_metadata_supported(metadata);
+    let primary_skip = if reparse_placeholder && !restore_windows_reparse {
+        let reason = if options.restore_policy == RestorePolicy::System {
+            "reparse placeholder restoration is unsupported on this host"
+        } else {
+            "reparse placeholder is outside the selected restore policy"
+        };
+        Some(("windows-backup-v1", "reparse-data", reason))
+    } else if options.restore_policy == RestorePolicy::Content && kind == TarEntryKind::Symlink {
+        Some(("portable-v1", "symlink", "symlink skipped by content restore policy"))
+    } else if matches!(kind, TarEntryKind::CharacterDevice | TarEntryKind::BlockDevice | TarEntryKind::Fifo)
+        && !(cfg!(any(target_os = "linux", target_os = "macos")) && options.restore_policy == RestorePolicy::System)
     {
+        let reason = if options.restore_policy == RestorePolicy::System {
+            "special object restoration is unsupported on this host"
+        } else {
+            "special object is outside the selected restore policy"
+        };
+        Some(("posix-backup-v1", "special-object", reason))
+    } else {
+        None
+    };
+    let primary_skip = primary_skip.map(|(profile, class, reason)| {
         diagnostics.push(
-            MetadataDiagnostic::new(
-                path,
-                "posix-backup-v1",
-                "special-object",
-                MetadataOperation::Plan,
-                MetadataDiagnosticStatus::Skipped,
-                if options.restore_policy == RestorePolicy::System {
-                    "special object restoration is unsupported on this host"
-                } else {
-                    "special object is outside the selected restore policy"
-                },
-            )
-            .for_restore(options.restore_policy, 2),
+            MetadataDiagnostic::new(path, profile, class, MetadataOperation::Plan, MetadataDiagnosticStatus::Skipped, reason)
+                .for_restore(options.restore_policy, restore_phase_for_kind(kind, reparse_placeholder)),
         );
-    }
+        reason
+    });
     if metadata.file_entry_flags & HAS_SPARSE_EXTENTS != 0 {
         let native_sparse_supported = cfg!(any(windows, target_os = "linux"));
         if options.restore_policy != RestorePolicy::Content && !native_sparse_supported && !options.allow_degraded {
@@ -1134,7 +1144,7 @@ pub(super) fn plan_restore(
             );
         }
     }
-    Ok(diagnostics)
+    Ok(MemberRestorePlan { diagnostics, primary_skip, restore_windows_reparse })
 }
 
 struct RegularWriterHandler<'a, W> {
@@ -1160,8 +1170,7 @@ struct FilesystemRestoreHandler<'a> {
     destination: Option<PreparedDestination>,
     temp_leaf: Option<PathBuf>,
     file: Option<fs::File>,
-    skipped_reparse_placeholder: bool,
-    skipped_by_policy: bool,
+    skip_reason: Option<&'static str>,
     materialized_hardlink: bool,
     native_sparse_active: bool,
     sparse_logical_size: u64,
@@ -1190,8 +1199,7 @@ impl<'a> FilesystemRestoreHandler<'a> {
             destination: None,
             temp_leaf: None,
             file: None,
-            skipped_reparse_placeholder: false,
-            skipped_by_policy: false,
+            skip_reason: None,
             materialized_hardlink: false,
             native_sparse_active: false,
             sparse_logical_size: 0,
@@ -1286,7 +1294,7 @@ impl<'a> FilesystemRestoreHandler<'a> {
             }
         }
         diagnostics.append(&mut self.planned_diagnostics);
-        if self.skipped_reparse_placeholder || self.skipped_by_policy {
+        if self.skip_reason.is_some() || (self.defer_hardlinks && member.kind == TarEntryKind::Hardlink) {
             self.staged_auxiliary.clear();
             return Ok(diagnostics);
         }
@@ -1431,32 +1439,16 @@ impl TarMemberStreamHandler for FilesystemRestoreHandler<'_> {
         if self.destination.is_some() || self.temp_leaf.is_some() || self.file.is_some() || self.active_auxiliary.is_some() {
             return Err(FormatError::InvalidArchive("previous streamed restore member was not finalized").into());
         }
-        self.skipped_reparse_placeholder = false;
-        self.skipped_by_policy = false;
         self.materialized_hardlink = false;
         self.native_sparse_active = false;
         self.sparse_logical_size = 0;
         self.sparse_extents.clear();
-        self.planned_diagnostics.clear();
-        self.planned_diagnostics = plan_restore(&member.path, &member.v45_metadata, member.kind, member.reparse_placeholder, self.options)?;
+        let plan = plan_member_restore(&member.path, &member.v45_metadata, member.kind, member.reparse_placeholder, self.options)?;
+        self.planned_diagnostics = plan.diagnostics;
+        self.skip_reason = plan.primary_skip;
         self.staged_auxiliary
             .retain(|item| native_auxiliary_restore_supported(&item.record, self.options.restore_policy == RestorePolicy::System, Some(member.kind)));
-        let restore_exact_windows_reparse = cfg!(windows)
-            && self.options.restore_policy == RestorePolicy::System
-            && self.options.system_authorized
-            && windows_reparse_metadata_supported(&member.v45_metadata);
-        if member.reparse_placeholder && !restore_exact_windows_reparse {
-            self.skipped_reparse_placeholder = true;
-            return Ok(());
-        }
-        if member.kind == TarEntryKind::Symlink && self.options.restore_policy == RestorePolicy::Content {
-            self.skipped_by_policy = true;
-            return Ok(());
-        }
-        let restore_posix_special =
-            cfg!(any(target_os = "linux", target_os = "macos")) && self.options.restore_policy == RestorePolicy::System && self.options.system_authorized;
-        if matches!(member.kind, TarEntryKind::CharacterDevice | TarEntryKind::BlockDevice | TarEntryKind::Fifo) && !restore_posix_special {
-            self.skipped_by_policy = true;
+        if self.skip_reason.is_some() {
             return Ok(());
         }
         let destination = prepare_destination(self.root, &member.path, member.kind, self.options)?;
@@ -1519,7 +1511,7 @@ impl TarMemberStreamHandler for FilesystemRestoreHandler<'_> {
             TarEntryKind::Symlink => {
                 let target = member.link_target.as_deref().ok_or(FormatError::InvalidArchive("symlink target is missing"))?;
                 validate_symlink_target(&member.path, target)?;
-                if restore_exact_windows_reparse {
+                if plan.restore_windows_reparse {
                     #[cfg(windows)]
                     create_windows_reparse_object(
                         &destination,
@@ -1610,7 +1602,6 @@ impl TarMemberStreamHandler for FilesystemRestoreHandler<'_> {
                 let target = member.link_target.as_deref().ok_or(FormatError::InvalidArchive("hardlink target is missing"))?;
                 if self.defer_hardlinks {
                     self.deferred_hardlinks.push((member.path.clone(), target.to_vec()));
-                    self.skipped_by_policy = true;
                     if self.options.restore_policy == RestorePolicy::Content {
                         self.planned_diagnostics.push(
                             MetadataDiagnostic::new(
@@ -1733,13 +1724,6 @@ impl TarMemberStreamHandler for FilesystemRestoreHandler<'_> {
         punch_linux_sparse_holes(file, self.sparse_logical_size, &self.sparse_extents)?;
         self.native_sparse_active = false;
         Ok(())
-    }
-}
-
-fn format_error_from_extract_error(error: ExtractError) -> FormatError {
-    match error {
-        ExtractError::Format(error) => error,
-        ExtractError::Output(_) => FormatError::FilesystemExtractionFailed("failed to write regular file"),
     }
 }
 

@@ -56,9 +56,11 @@ pub use reader::{
     open_seekable_archive_with_bootstrap_sidecar_options, open_seekable_archive_with_recipient_wrap_resolver_options, public_no_key_inspect_footer,
     public_no_key_verify_archive_with, public_no_key_verify_readers_with, public_no_key_verify_readers_with_options, public_no_key_verify_volumes_with,
     public_no_key_verify_volumes_with_options, sequential_extract_tar_stream, validate_volume_set_member_metadata, ArchiveContentVerification, ArchiveEntry,
-    ArchiveExtractProgressSink, ArchiveIndexEntry, ArchiveReadAt, ArchiveRepairPatch, ExtractedFilesReport, OpenedArchive, PublicNoKeyDiagnostic,
+    ArchiveExtractProgressSink, ArchiveIndexEntry, ArchiveReadAt, ArchiveRepairPatch, ExtractedFilesReport, OpenedArchive, OpenedVolume, PublicNoKeyDiagnostic,
     PublicNoKeyFooterInspection, PublicNoKeyFooterStatus, PublicNoKeyVerification, ReaderOptions, RecipientWrapArchiveIdentity,
-    RecipientWrapCandidateMasterKey, RecipientWrapRecordContext, RootAuthDiagnostic, RootAuthVerification,
+    RecipientWrapCandidateMasterKey, RecipientWrapRecordContext, RejectedVolume, RootAuthDiagnostic, RootAuthVerification, SalvageArchive, SalvageError,
+    SalvageExtractionReport, SalvageOpenError, SeekableArchiveKey, SeekableOpenError, SeekableOpenStage, SeekableVolumeInputs, SelectedFileExtraction,
+    VolumeOpenReport,
 };
 pub use streaming_writer::{
     write_sized_raw_member_archive_to_sink_with_kdf_and_root_auth, write_tar_stream_archive, write_tar_stream_archive_to_sink,

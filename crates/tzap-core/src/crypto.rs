@@ -36,7 +36,7 @@ const ARGON2ID_MIN_SALT_LEN: u16 = 8;
 const ARGON2ID_MAX_SALT_LEN: u16 = 64;
 const RECIPIENT_WRAP_TABLE_VERSION: u16 = 1;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum KdfParams {
     None,
     Raw,
@@ -45,6 +45,15 @@ pub enum KdfParams {
 }
 
 impl KdfParams {
+    pub(crate) fn algorithm(&self) -> KdfAlgo {
+        match self {
+            Self::None => KdfAlgo::None,
+            Self::Raw => KdfAlgo::Raw,
+            Self::Argon2id { .. } => KdfAlgo::Argon2id,
+            Self::RecipientWrap { .. } => KdfAlgo::RecipientWrap,
+        }
+    }
+
     pub fn parse(algo: KdfAlgo, bytes: &[u8]) -> Result<(Self, usize), FormatError> {
         match algo {
             KdfAlgo::Raw => parse_raw_kdf_params(bytes),

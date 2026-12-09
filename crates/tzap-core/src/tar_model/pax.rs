@@ -1248,18 +1248,7 @@ pub(crate) fn validate_owned_restore_plan(
     }
     for member in selected.values() {
         if member.kind == TarEntryKind::Hardlink {
-            let target_path = member.link_target.as_deref().ok_or(FormatError::InvalidArchive("hardlink target is missing"))?;
-            let target = selected
-                .get(&restore_path_collision_key(target_path, case_insensitive_paths))
-                .ok_or(FormatError::InvalidArchive("hardlink target is not present in the selected restore graph"))?;
-            if target.kind != TarEntryKind::Regular || target.reparse_placeholder {
-                return Err(FormatError::InvalidArchive("hardlink target is not a canonical regular primary"));
-            }
-            let alias_metadata = member.v45_metadata.as_ref().expect("checked above");
-            let target_metadata = target.v45_metadata.as_ref().expect("checked above");
-            if alias_metadata.portable_mirror != target_metadata.portable_mirror {
-                return Err(FormatError::InvalidArchive("hardlink portable metadata mirror differs from canonical target"));
-            }
+            validate_owned_hardlink_target(member, &selected, case_insensitive_paths)?;
         }
 
         let mut ancestor = Vec::new();
@@ -1278,6 +1267,26 @@ pub(crate) fn validate_owned_restore_plan(
                 }
             }
         }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_owned_hardlink_target(
+    member: &OwnedTarMember,
+    selected: &BTreeMap<Vec<u8>, &OwnedTarMember>,
+    case_insensitive_paths: bool,
+) -> Result<(), FormatError> {
+    let target_path = member.link_target.as_deref().ok_or(FormatError::InvalidArchive("hardlink target is missing"))?;
+    let target = selected
+        .get(&restore_path_collision_key(target_path, case_insensitive_paths))
+        .ok_or(FormatError::InvalidArchive("hardlink target is not present in the selected restore graph"))?;
+    if target.kind != TarEntryKind::Regular || target.reparse_placeholder {
+        return Err(FormatError::InvalidArchive("hardlink target is not a canonical regular primary"));
+    }
+    let (alias_metadata, target_metadata) =
+        member.v45_metadata.as_ref().zip(target.v45_metadata.as_ref()).ok_or(FormatError::InvalidArchive("revision-45 member metadata is missing"))?;
+    if alias_metadata.portable_mirror != target_metadata.portable_mirror {
+        return Err(FormatError::InvalidArchive("hardlink portable metadata mirror differs from canonical target"));
     }
     Ok(())
 }

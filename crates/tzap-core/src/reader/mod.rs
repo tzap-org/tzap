@@ -7,7 +7,7 @@ use std::sync::Arc;
 use sha2::{Digest, Sha256};
 
 use crate::compression::validate_exact_zstd_frame;
-use crate::crypto::{verify_integrity_tag, HmacDomain, MasterKey, Subkeys};
+use crate::crypto::{MasterKey, Subkeys};
 use crate::entry_metadata::ArchiveTimestamp;
 use crate::fec::{encode_parity_gf16, repair_data_gf16};
 use crate::format::{
@@ -19,7 +19,6 @@ use crate::metadata::{
     ShardEntry,
 };
 use crate::non_seekable_reader::{StreamedEnvelopeSummary, StreamedFrameSummary, StreamedPayloadSummary};
-use crate::raw_stream_profile::reject_unsupported_raw_stream_profile;
 use crate::root_auth::{
     archive_root_for_revision, critical_metadata_digest, data_block_merkle_leaf_hash_for_revision, data_block_merkle_root_from_leaf_hashes_for_revision,
     fec_layout_digest_for_revision, index_digest_for_revision, root_auth_descriptor_digest_for_revision, signer_identity_digest, ArchiveRootInputs,
@@ -30,13 +29,14 @@ use crate::tar_model::replay_windows_descendant_metadata;
 use crate::tar_model::{
     inspect_streaming_tar_member_group, metadata_verification_report, parse_tar_member_group, plan_owned_member_restore, restore_phase,
     restore_regular_file_metadata_to_open_file, restore_streaming_tar_member_group, stream_regular_tar_member_group_to_writer,
-    validate_next_owned_restore_member, validate_owned_restore_plan, ExpectedMember, MetadataDiagnostic, MetadataVerificationReport, NoopTarStreamObserver,
-    OwnedTarMember, SafeExtractionOptions, StreamingMemberExpectation, TarEntryKind, TarMemberGroupReader, TarStreamFilesystemRestoreObserver,
-    TarStreamObserver, TarStreamSummaryValidator, ValidatingRestoreObserver,
+    validate_next_owned_restore_member, validate_owned_hardlink_target, validate_owned_restore_plan, ExpectedMember, MetadataDiagnostic,
+    MetadataVerificationReport, NoopTarStreamObserver, OwnedTarMember, SafeExtractionOptions, StreamedEntryRestore, StreamingMemberExpectation, TarEntryKind,
+    TarMemberGroupReader, TarStreamFilesystemRestoreObserver, TarStreamObserver, TarStreamSummaryValidator, ValidatingRestoreObserver,
 };
 use crate::wire::{BlockRecord, CryptoHeader, CryptoHeaderFixed, ManifestFooter, RootAuthFooterV1, VolumeHeader, VolumeTrailer};
 
 pub mod cmra;
+mod salvage;
 pub mod sidecar;
 pub mod validation;
 pub mod volume;
@@ -45,13 +45,43 @@ pub mod volume;
 mod tests;
 
 pub(crate) use cmra::*;
+pub use salvage::{SalvageArchive, SalvageError, SalvageExtractionReport, SalvageOpenError};
 pub(crate) use sidecar::*;
 pub(crate) use validation::*;
 pub use volume::public_no_key_inspect_footer;
 pub use volume::public_no_key_verify_readers_with_options;
 pub use volume::public_no_key_verify_volumes_with_options;
 pub(crate) use volume::*;
-pub use volume::{validate_volume_set_member_metadata, PublicNoKeyFooterInspection, PublicNoKeyFooterStatus};
+pub use volume::{
+    validate_volume_set_member_metadata, OpenedVolume, PublicNoKeyFooterInspection, PublicNoKeyFooterStatus, RejectedVolume, SeekableArchiveKey,
+    SeekableOpenError, SeekableOpenStage, VolumeOpenReport,
+};
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SeekableVolumeMode {
+    Ordinary,
+    Salvage,
+}
+
+/// Seekable volume readers supplied explicitly or found beside a primary volume.
+pub struct SeekableVolumeInputs<R> {
+    readers: Vec<R>,
+    discovered: bool,
+}
+
+impl<R> SeekableVolumeInputs<R> {
+    /// The first reader is the volume selected by the caller. Its physical or
+    /// terminal header must identify the archive if that volume cannot be opened.
+    pub fn from_discovery(readers: Vec<R>) -> Self {
+        Self { readers, discovered: true }
+    }
+}
+
+impl<R> From<Vec<R>> for SeekableVolumeInputs<R> {
+    fn from(readers: Vec<R>) -> Self {
+        Self { readers, discovered: false }
+    }
+}
+
 pub(crate) const TRAILER_HMAC_COVERED_LEN: usize = 96;
 pub(crate) const MANIFEST_HMAC_COVERED_LEN: usize = 104;
 pub(crate) const SIDECAR_HMAC_COVERED_LEN: usize = 92;
@@ -330,6 +360,21 @@ pub struct ExtractedFilesReport {
     pub operation_outcome: crate::format::OperationOutcome,
 }
 
+impl ExtractedFilesReport {
+    fn from_outcomes(restored: Vec<(String, Vec<MetadataDiagnostic>)>, entry_outcomes: Vec<ArchiveEntryOutcome>) -> Self {
+        // An entry excluded by the chosen restore policy was handled as requested.
+        let partial = entry_outcomes.iter().any(|entry| entry.disposition != ArchiveEntryDisposition::Skipped || entry.format_error.is_some());
+        let operation_outcome = if partial { crate::format::OperationOutcome::Partial } else { crate::format::OperationOutcome::Complete };
+        Self { restored, entry_outcomes, operation_outcome }
+    }
+
+    /// The first entry-level error, if any. Deliberate policy skips are
+    /// available in `entry_outcomes` without a format error.
+    pub fn first_entry_error(&self) -> Option<FormatError> {
+        self.entry_outcomes.iter().find_map(|entry| entry.format_error)
+    }
+}
+
 impl ArchiveContentVerification<'_> {
     /// Per-entry revision-45 capture, profile, restore-capability, and fidelity
     /// results. Fast verification returns `None` when payload semantics were
@@ -465,6 +510,70 @@ pub(crate) struct WinningIndexEntry {
     file_data_size: u64,
     shard_index: usize,
     file_index: usize,
+}
+
+struct IndexedFileSelection {
+    requested: BTreeSet<String>,
+    entries: Vec<(String, WinningIndexEntry)>,
+    missing_paths: Vec<String>,
+    entry_outcomes: Vec<ArchiveEntryOutcome>,
+}
+
+/// A resolved filesystem extraction selection and the index shards it uses.
+pub struct SelectedFileExtraction<'a> {
+    archive: &'a OpenedArchive,
+    shards: Vec<IndexShard>,
+    selection: IndexedFileSelection,
+    mode: IndexedRestoreMode,
+}
+
+impl SelectedFileExtraction<'_> {
+    /// Requested names absent from the archive's final view, in request order.
+    pub fn missing_paths(&self) -> &[String] {
+        &self.selection.missing_paths
+    }
+
+    /// Restore the selection and its hardlink dependencies to an existing root.
+    pub fn extract_to(self, root: &Path, options: SafeExtractionOptions, jobs: usize) -> Result<ExtractedFilesReport, FormatError> {
+        self.restore(root, options, jobs).map(|(report, _)| report)
+    }
+
+    fn restore(self, root: &Path, options: SafeExtractionOptions, jobs: usize) -> Result<(ExtractedFilesReport, usize), FormatError> {
+        if jobs == 0 {
+            return Err(FormatError::ReaderUnsupported("jobs must be at least 1"));
+        }
+        if self.mode == IndexedRestoreMode::Ordinary && !self.missing_paths().is_empty() {
+            return Err(FormatError::ReaderUnsupported("selected archive path is absent from the final index"));
+        }
+        let mut report = self.archive.extract_winning_index_entries_to(&self.shards, self.selection.entries, root, options, jobs, self.mode)?.report;
+        if !self.selection.entry_outcomes.is_empty() {
+            report.entry_outcomes.extend(self.selection.entry_outcomes);
+            report = ExtractedFilesReport::from_outcomes(report.restored, report.entry_outcomes);
+        }
+        let restored_requested_entries = report.restored.iter().filter(|(path, _)| self.selection.requested.contains(path)).count();
+        Ok((report, restored_requested_entries))
+    }
+}
+
+struct IndexedRestoreResult {
+    report: ExtractedFilesReport,
+    policy_skips: Vec<(String, Vec<MetadataDiagnostic>)>,
+}
+
+impl IndexedRestoreResult {
+    fn new(
+        restored: Vec<(String, Vec<MetadataDiagnostic>)>,
+        entry_outcomes: Vec<ArchiveEntryOutcome>,
+        policy_skips: Vec<(String, Vec<MetadataDiagnostic>)>,
+    ) -> Self {
+        Self { report: ExtractedFilesReport::from_outcomes(restored, entry_outcomes), policy_skips }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IndexedRestoreMode {
+    Ordinary,
+    Salvage,
 }
 
 pub(crate) struct LocatedIndexFile {
@@ -801,7 +910,7 @@ pub fn open_seekable_archive_with_bootstrap_sidecar_options<R: ArchiveReadAt>(
     master_key: &MasterKey,
     options: ReaderOptions,
 ) -> Result<OpenedArchive, FormatError> {
-    OpenedArchive::open_seekable_volumes_with_options_for_mode(vec![Arc::new(reader) as Arc<dyn ArchiveReadAt>], master_key, options, Some(bootstrap_sidecar))
+    OpenedArchive::open_seekable_inputs(vec![reader], SeekableArchiveKey::MasterKey(master_key), Some(bootstrap_sidecar), options).map(|(opened, _)| opened)
 }
 
 pub fn open_seekable_archive_with_recipient_wrap_resolver_options<R, F>(reader: R, resolver: F, options: ReaderOptions) -> Result<OpenedArchive, FormatError>
@@ -990,222 +1099,20 @@ impl OpenedArchive {
         })
     }
 
-    pub fn open_seekable_with_recipient_wrap_resolver_options<R, F>(reader: R, mut resolver: F, options: ReaderOptions) -> Result<Self, FormatError>
+    pub fn open_seekable_with_recipient_wrap_resolver_options<R, F>(reader: R, resolver: F, options: ReaderOptions) -> Result<Self, FormatError>
     where
         R: ArchiveReadAt,
         F: FnMut(RecipientWrapRecordContext<'_>) -> Result<Vec<RecipientWrapCandidateMasterKey>, FormatError>,
     {
-        validate_reader_options(options)?;
-        let reader = Arc::new(reader) as Arc<dyn ArchiveReadAt>;
-        let observed_len = reader.len()?;
-        let observed_archive_bytes = observed_archive_size([observed_len])?;
-        let mut parsed = parse_seekable_read_at_volume_with_recipient_wrap_resolver(reader.clone(), &mut resolver, options)?;
-        let manifest_footer = match parsed.manifest_footer.take() {
-            Some(footer) => footer,
-            None => {
-                return Err(parsed.manifest_footer_error.take().unwrap_or(FormatError::InvalidArchive("no verified ManifestFooter found")));
-            }
-        };
-        let observed_volume_count = 1;
-        let missing_volume_count =
-            parsed.crypto_header.stripe_width.checked_sub(observed_volume_count).ok_or(FormatError::InvalidArchive("volume count overflow"))?;
-        if missing_volume_count > parsed.crypto_header.volume_loss_tolerance as u32 {
-            return Err(FormatError::InvalidArchive("missing volume count exceeds volume_loss_tolerance"));
-        }
-
-        let record_len = block_record_len(parsed.crypto_header.block_size as usize)?;
-        let mut lazy_volume_slots = Vec::new();
-        lazy_volume_slots.resize_with(parsed.crypto_header.stripe_width as usize, || None);
-        let slot = parsed.volume_header.volume_index as usize;
-        if slot >= lazy_volume_slots.len() {
-            return Err(FormatError::InvalidArchive("authenticated volume index exceeds stripe_width"));
-        }
-        lazy_volume_slots[slot] = Some(SeekableVolumeSource {
-            reader: parsed.reader.clone(),
-            volume_index: parsed.volume_header.volume_index,
-            block_records_start: parsed.block_records_start,
-            block_count: parsed.volume_trailer.block_count,
-            record_len,
-            block_size: parsed.crypto_header.block_size as usize,
-        });
-        let lazy_source = Arc::new(SeekableBlockSource { stripe_width: parsed.crypto_header.stripe_width, volumes: lazy_volume_slots });
-        let blocks = BTreeMap::new();
-        let block_provider = OpenedBlockProvider { memory_blocks: &blocks, lazy_blocks: Some(lazy_source.as_ref()) };
-        let limits = metadata_limits(&parsed.crypto_header);
-        let index_root_plaintext = load_metadata_object_from_parts(
-            &block_provider,
-            ObjectLoadContext::index_root(&parsed.volume_header, &parsed.crypto_header, &parsed.subkeys, index_root_extent_from_manifest(&manifest_footer)),
-            manifest_footer.index_root_decompressed_size,
-        )?;
-        let index_root = IndexRoot::parse(&index_root_plaintext, parsed.crypto_header.has_dictionary != 0, limits)?;
-        let block_provider = OpenedBlockProvider { memory_blocks: &blocks, lazy_blocks: Some(lazy_source.as_ref()) };
-        let payload_dictionary = load_archive_dictionary(&block_provider, &parsed.subkeys, &parsed.volume_header, &parsed.crypto_header, &index_root)?;
-
-        Ok(Self {
-            options,
-            observed_archive_bytes,
-            observed_volume_count,
-            subkeys: parsed.subkeys,
-            blocks,
-            lazy_blocks: Some(lazy_source),
-            crypto_header_bytes: parsed.crypto_header_bytes,
-            volume_header: parsed.volume_header,
-            crypto_header: parsed.crypto_header,
-            manifest_footer,
-            volume_trailer: Some(parsed.volume_trailer),
-            root_auth_footer: parsed.root_auth_footer,
-            index_root,
-            payload_dictionary,
-        })
+        Self::open_seekable_volumes_with_recipient_wrap_resolver_options(vec![reader], resolver, options)
     }
 
-    pub fn open_seekable_volumes_with_recipient_wrap_resolver_options<R, F>(
-        readers: Vec<R>,
-        mut resolver: F,
-        options: ReaderOptions,
-    ) -> Result<Self, FormatError>
+    pub fn open_seekable_volumes_with_recipient_wrap_resolver_options<R, F>(readers: Vec<R>, resolver: F, options: ReaderOptions) -> Result<Self, FormatError>
     where
         R: ArchiveReadAt,
         F: FnMut(RecipientWrapRecordContext<'_>) -> Result<Vec<RecipientWrapCandidateMasterKey>, FormatError>,
     {
-        validate_reader_options(options)?;
-        if readers.is_empty() {
-            return Err(FormatError::InvalidArchive("no volumes supplied"));
-        }
-        let readers = readers.into_iter().map(|reader| Arc::new(reader) as Arc<dyn ArchiveReadAt>).collect::<Vec<_>>();
-        let observed_archive_bytes = observed_archive_size(readers.iter().map(|reader| reader.len()).collect::<Result<Vec<_>, _>>()?)?;
-        let mut first: Option<ParsedSeekableReadAtVolume> = None;
-        let mut manifest_authority: Option<ManifestFooter> = None;
-        let mut manifest_authority_volume_header: Option<VolumeHeader> = None;
-        let mut manifest_authority_volume_trailer: Option<VolumeTrailer> = None;
-        let mut root_auth_authority: Option<RootAuthFooterV1> = None;
-        let mut root_auth_authority_bytes: Option<Vec<u8>> = None;
-        let mut saw_root_auth_absent = false;
-        let mut first_manifest_footer_error: Option<FormatError> = None;
-        let mut seen_volume_indexes = BTreeSet::new();
-        let mut lazy_volume_slots: Vec<Option<SeekableVolumeSource>> = Vec::new();
-
-        for reader in readers {
-            let mut parsed = parse_seekable_read_at_volume_with_recipient_wrap_resolver(reader, &mut resolver, options)?;
-            if !seen_volume_indexes.insert(parsed.volume_header.volume_index) {
-                return Err(FormatError::InvalidArchive("duplicate authenticated volume index"));
-            }
-
-            if let Some(first) = &first {
-                validate_volume_set_member_metadata(
-                    &first.volume_header,
-                    &first.crypto_header,
-                    &first.crypto_header_bytes,
-                    &parsed.volume_header,
-                    &parsed.crypto_header,
-                    &parsed.crypto_header_bytes,
-                )?;
-                validate_key_wrap_table_bytes_match(&first.key_wrap_table_bytes, &parsed.key_wrap_table_bytes)?;
-            } else {
-                lazy_volume_slots.resize_with(parsed.crypto_header.stripe_width as usize, || None);
-            }
-
-            if let Some(footer) = &parsed.manifest_footer {
-                if let Some(authority) = &manifest_authority {
-                    if !manifest_bootstrap_fields_match(authority, footer) {
-                        return Err(FormatError::InvalidArchive("ManifestFooter bootstrap fields differ"));
-                    }
-                } else {
-                    manifest_authority = Some(footer.clone());
-                    manifest_authority_volume_header = Some(parsed.volume_header.clone());
-                    manifest_authority_volume_trailer = Some(parsed.volume_trailer.clone());
-                }
-            } else if first_manifest_footer_error.is_none() {
-                first_manifest_footer_error = parsed.manifest_footer_error.take();
-            }
-
-            match (&parsed.root_auth_footer, &parsed.root_auth_footer_bytes) {
-                (Some(footer), Some(bytes)) => {
-                    if saw_root_auth_absent {
-                        return Err(FormatError::InvalidArchive("root-auth footer presence differs across volumes"));
-                    }
-                    if let Some(authority_bytes) = &root_auth_authority_bytes {
-                        if authority_bytes != bytes {
-                            return Err(FormatError::InvalidArchive("RootAuthFooter copies differ"));
-                        }
-                    } else {
-                        root_auth_authority = Some(footer.clone());
-                        root_auth_authority_bytes = Some(bytes.clone());
-                    }
-                }
-                (None, None) => {
-                    if root_auth_authority_bytes.is_some() {
-                        return Err(FormatError::InvalidArchive("root-auth footer presence differs across volumes"));
-                    }
-                    saw_root_auth_absent = true;
-                }
-                _ => {
-                    return Err(FormatError::InvalidArchive("root-auth footer terminal state is inconsistent"));
-                }
-            }
-
-            let record_len = block_record_len(parsed.crypto_header.block_size as usize)?;
-            let source = SeekableVolumeSource {
-                reader: parsed.reader.clone(),
-                volume_index: parsed.volume_header.volume_index,
-                block_records_start: parsed.block_records_start,
-                block_count: parsed.volume_trailer.block_count,
-                record_len,
-                block_size: parsed.crypto_header.block_size as usize,
-            };
-            let slot = parsed.volume_header.volume_index as usize;
-            if slot >= lazy_volume_slots.len() || lazy_volume_slots[slot].replace(source).is_some() {
-                return Err(FormatError::InvalidArchive("duplicate authenticated volume index"));
-            }
-
-            if first.is_none() {
-                first = Some(parsed);
-            }
-        }
-
-        let first = first.ok_or(FormatError::InvalidArchive("no volumes supplied"))?;
-        let manifest_footer = manifest_authority.ok_or(match first_manifest_footer_error {
-            Some(err) => err,
-            None => FormatError::InvalidArchive("no verified ManifestFooter found"),
-        })?;
-        let authority_volume_header = manifest_authority_volume_header.ok_or(FormatError::InvalidArchive("no verified ManifestFooter found"))?;
-        let authority_volume_trailer = manifest_authority_volume_trailer.ok_or(FormatError::InvalidArchive("no verified ManifestFooter found"))?;
-        let observed_volume_count = u32::try_from(seen_volume_indexes.len()).map_err(|_| FormatError::InvalidArchive("volume count overflow"))?;
-        let missing_volume_count =
-            first.crypto_header.stripe_width.checked_sub(observed_volume_count).ok_or(FormatError::InvalidArchive("volume count overflow"))?;
-        if missing_volume_count > first.crypto_header.volume_loss_tolerance as u32 {
-            return Err(FormatError::InvalidArchive("missing volume count exceeds volume_loss_tolerance"));
-        }
-
-        let blocks = BTreeMap::new();
-        let lazy_source = Arc::new(SeekableBlockSource { stripe_width: first.crypto_header.stripe_width, volumes: lazy_volume_slots });
-        let block_provider = OpenedBlockProvider { memory_blocks: &blocks, lazy_blocks: Some(lazy_source.as_ref()) };
-        let limits = metadata_limits(&first.crypto_header);
-        let index_root_plaintext = load_metadata_object_from_parts(
-            &block_provider,
-            ObjectLoadContext::index_root(&first.volume_header, &first.crypto_header, &first.subkeys, index_root_extent_from_manifest(&manifest_footer)),
-            manifest_footer.index_root_decompressed_size,
-        )?;
-        let index_root = IndexRoot::parse(&index_root_plaintext, first.crypto_header.has_dictionary != 0, limits)?;
-        let block_provider = OpenedBlockProvider { memory_blocks: &blocks, lazy_blocks: Some(lazy_source.as_ref()) };
-        let payload_dictionary = load_archive_dictionary(&block_provider, &first.subkeys, &first.volume_header, &first.crypto_header, &index_root)?;
-
-        Ok(Self {
-            options,
-            observed_archive_bytes,
-            observed_volume_count,
-            subkeys: first.subkeys,
-            blocks,
-            lazy_blocks: Some(lazy_source),
-            crypto_header_bytes: first.crypto_header_bytes,
-            volume_header: authority_volume_header,
-            crypto_header: first.crypto_header,
-            manifest_footer,
-            volume_trailer: Some(authority_volume_trailer),
-            root_auth_footer: root_auth_authority,
-            index_root,
-            payload_dictionary,
-        })
+        Self::open_seekable_inputs_with_recipient_wrap_resolver(readers, resolver, options).map(|(opened, _)| opened)
     }
 
     pub fn open_volumes_with_options(volumes: &[&[u8]], master_key: &MasterKey, options: ReaderOptions) -> Result<Self, FormatError> {
@@ -1345,45 +1252,111 @@ impl OpenedArchive {
     }
 
     pub fn open_seekable_volumes_with_options<R: ArchiveReadAt>(readers: Vec<R>, master_key: &MasterKey, options: ReaderOptions) -> Result<Self, FormatError> {
-        let readers = readers.into_iter().map(|reader| Arc::new(reader) as Arc<dyn ArchiveReadAt>).collect::<Vec<_>>();
-        Self::open_seekable_volumes_with_options_for_mode(readers, master_key, options, None)
+        Self::open_seekable_inputs(readers, SeekableArchiveKey::MasterKey(master_key), None, options).map(|(opened, _)| opened)
     }
 
-    fn open_seekable_volumes_with_options_for_mode(
-        readers: Vec<Arc<dyn ArchiveReadAt>>,
-        master_key: &MasterKey,
+    /// Open seekable readers with the given credentials. For discovered input,
+    /// rejected readers are reported by input index. The accepted volume set
+    /// still has to satisfy its loss tolerance and all set-level validation.
+    pub fn open_seekable_inputs<R: ArchiveReadAt>(
+        inputs: impl Into<SeekableVolumeInputs<R>>,
+        key: SeekableArchiveKey<'_>,
+        bootstrap_sidecar: Option<&[u8]>,
+        options: ReaderOptions,
+    ) -> Result<(Self, VolumeOpenReport), FormatError> {
+        let mut resolve_key = seekable_key_resolver(key);
+        Self::open_regular_seekable_inputs(inputs.into(), options, bootstrap_sidecar, |reader, len| {
+            parse_seekable_read_at_volume(reader, len, &mut resolve_key, options)
+        })
+    }
+
+    /// Open explicit or discovered seekable inputs using a RecipientWrap resolver.
+    pub fn open_seekable_inputs_with_recipient_wrap_resolver<R, F>(
+        inputs: impl Into<SeekableVolumeInputs<R>>,
+        mut resolver: F,
+        options: ReaderOptions,
+    ) -> Result<(Self, VolumeOpenReport), FormatError>
+    where
+        R: ArchiveReadAt,
+        F: FnMut(RecipientWrapRecordContext<'_>) -> Result<Vec<RecipientWrapCandidateMasterKey>, FormatError>,
+    {
+        Self::open_regular_seekable_inputs(inputs.into(), options, None, |reader, len| {
+            parse_seekable_read_at_volume_with_recipient_wrap_resolver(reader, len, &mut resolver, options)
+        })
+    }
+
+    fn open_regular_seekable_inputs<R: ArchiveReadAt>(
+        inputs: SeekableVolumeInputs<R>,
         options: ReaderOptions,
         bootstrap_sidecar: Option<&[u8]>,
-    ) -> Result<Self, FormatError> {
+        parse: impl FnMut(Arc<dyn ArchiveReadAt>, u64) -> Result<ParsedSeekableReadAtVolume, FormatError>,
+    ) -> Result<(Self, VolumeOpenReport), FormatError> {
+        let mut volumes = VolumeOpenReport::default();
+        let opened = Self::open_seekable_volume_set(inputs, options, bootstrap_sidecar, SeekableVolumeMode::Ordinary, &mut volumes, parse)
+            .map_err(|error| error.cause)?;
+        Ok((opened, volumes))
+    }
+
+    fn open_seekable_volume_set<R: ArchiveReadAt>(
+        inputs: SeekableVolumeInputs<R>,
+        options: ReaderOptions,
+        bootstrap_sidecar: Option<&[u8]>,
+        mode: SeekableVolumeMode,
+        report: &mut VolumeOpenReport,
+        mut parse: impl FnMut(Arc<dyn ArchiveReadAt>, u64) -> Result<ParsedSeekableReadAtVolume, FormatError>,
+    ) -> Result<Self, SeekableOpenError> {
         validate_reader_options(options)?;
+        let SeekableVolumeInputs { readers, discovered } = inputs;
         if readers.is_empty() {
-            return Err(FormatError::InvalidArchive("no volumes supplied"));
+            return Err(FormatError::InvalidArchive("no volumes supplied").into());
         }
         if bootstrap_sidecar.is_some() && readers.len() > 1 {
-            return Err(FormatError::ReaderUnsupported("multi-volume inputs with bootstrap sidecar are not supported"));
+            return Err(FormatError::ReaderUnsupported("multi-volume inputs with bootstrap sidecar are not supported").into());
         }
 
-        let observed_archive_bytes = observed_archive_size(
-            readers.iter().map(|reader| reader.len()).collect::<Result<Vec<_>, _>>()?.into_iter().chain(bootstrap_sidecar.map(|sidecar| sidecar.len() as u64)),
-        )?;
+        let mut observed_archive_bytes = bootstrap_sidecar.map_or(0, |sidecar| sidecar.len() as u64);
         let mut first: Option<ParsedSeekableReadAtVolume> = None;
-        let mut manifest_authority: Option<ManifestFooter> = None;
-        let mut manifest_authority_volume_header: Option<VolumeHeader> = None;
-        let mut manifest_authority_volume_trailer: Option<VolumeTrailer> = None;
+        let mut manifest_authority: Option<(ManifestFooter, VolumeHeader, VolumeTrailer)> = None;
         let mut root_auth_authority: Option<RootAuthFooterV1> = None;
         let mut root_auth_authority_bytes: Option<Vec<u8>> = None;
         let mut saw_root_auth_absent = false;
         let mut first_manifest_footer_error: Option<FormatError> = None;
-        let mut seen_volume_indexes = BTreeSet::new();
         let mut lazy_volume_slots: Vec<Option<SeekableVolumeSource>> = Vec::new();
+        let mut rejected_primary: Option<(VolumeHeader, FormatError)> = None;
 
-        for reader in readers {
-            let mut parsed = parse_seekable_read_at_volume(reader, master_key, options)?;
+        for (input_index, reader) in readers.into_iter().enumerate() {
+            let reader = Arc::new(reader) as Arc<dyn ArchiveReadAt>;
+            let input = reader.len().and_then(|len| {
+                let parsed = parse(reader.clone(), len)?;
+                if let Some((primary_header, _)) = &rejected_primary {
+                    validate_volume_set_identity(primary_header, &parsed.volume_header)?;
+                }
+                Ok((len, parsed))
+            });
+            let (len, mut parsed) = match input {
+                Ok(input) => input,
+                Err(cause) if discovered || mode == SeekableVolumeMode::Salvage => {
+                    report.rejected.push(RejectedVolume { input_index, cause });
+                    if discovered && input_index == 0 {
+                        // A header hint can constrain discovery without
+                        // authorizing the primary as part of the volume set.
+                        let header = discovery_header_hint(reader.as_ref()).ok_or(FormatError::UnidentifiedDiscoveryPrimary)?;
+                        rejected_primary = Some((header, cause));
+                    }
+                    continue;
+                }
+                Err(cause) => return Err(cause.into()),
+            };
+            observed_archive_bytes = observed_archive_size([observed_archive_bytes, len])?;
+            if mode == SeekableVolumeMode::Salvage && !parsed.crypto_header.aead_algo.is_encrypted() {
+                return Err(FormatError::ReaderUnsupported("salvage requires an encrypted archive").into());
+            }
             if bootstrap_sidecar.is_some() {
                 validate_bootstrap_single_volume_input(&parsed.volume_header, &parsed.crypto_header)?;
             }
-            if !seen_volume_indexes.insert(parsed.volume_header.volume_index) {
-                return Err(FormatError::InvalidArchive("duplicate authenticated volume index"));
+            let volume_index = parsed.volume_header.volume_index as usize;
+            if lazy_volume_slots.get(volume_index).is_some_and(Option::is_some) {
+                return Err(FormatError::InvalidArchive("duplicate authenticated volume index").into());
             }
 
             if let Some(first) = &first {
@@ -1401,14 +1374,12 @@ impl OpenedArchive {
             }
 
             if let Some(footer) = &parsed.manifest_footer {
-                if let Some(authority) = &manifest_authority {
+                if let Some((authority, _, _)) = &manifest_authority {
                     if !manifest_bootstrap_fields_match(authority, footer) {
-                        return Err(FormatError::InvalidArchive("ManifestFooter bootstrap fields differ"));
+                        return Err(FormatError::InvalidArchive("ManifestFooter bootstrap fields differ").into());
                     }
                 } else {
-                    manifest_authority = Some(footer.clone());
-                    manifest_authority_volume_header = Some(parsed.volume_header.clone());
-                    manifest_authority_volume_trailer = Some(parsed.volume_trailer.clone());
+                    manifest_authority = Some((footer.clone(), parsed.volume_header.clone(), parsed.volume_trailer.clone()));
                 }
             } else if first_manifest_footer_error.is_none() {
                 first_manifest_footer_error = parsed.manifest_footer_error.take();
@@ -1417,11 +1388,11 @@ impl OpenedArchive {
             match (&parsed.root_auth_footer, &parsed.root_auth_footer_bytes) {
                 (Some(footer), Some(bytes)) => {
                     if saw_root_auth_absent {
-                        return Err(FormatError::InvalidArchive("root-auth footer presence differs across volumes"));
+                        return Err(FormatError::InvalidArchive("root-auth footer presence differs across volumes").into());
                     }
                     if let Some(authority_bytes) = &root_auth_authority_bytes {
                         if authority_bytes != bytes {
-                            return Err(FormatError::InvalidArchive("RootAuthFooter copies differ"));
+                            return Err(FormatError::InvalidArchive("RootAuthFooter copies differ").into());
                         }
                     } else {
                         root_auth_authority = Some(footer.clone());
@@ -1430,12 +1401,12 @@ impl OpenedArchive {
                 }
                 (None, None) => {
                     if root_auth_authority_bytes.is_some() {
-                        return Err(FormatError::InvalidArchive("root-auth footer presence differs across volumes"));
+                        return Err(FormatError::InvalidArchive("root-auth footer presence differs across volumes").into());
                     }
                     saw_root_auth_absent = true;
                 }
                 _ => {
-                    return Err(FormatError::InvalidArchive("root-auth footer terminal state is inconsistent"));
+                    return Err(FormatError::InvalidArchive("root-auth footer terminal state is inconsistent").into());
                 }
             }
 
@@ -1448,29 +1419,26 @@ impl OpenedArchive {
                 record_len,
                 block_size: parsed.crypto_header.block_size as usize,
             };
-            let slot = parsed.volume_header.volume_index as usize;
-            if slot >= lazy_volume_slots.len() || lazy_volume_slots[slot].replace(source).is_some() {
-                return Err(FormatError::InvalidArchive("duplicate authenticated volume index"));
-            }
+            let slot = lazy_volume_slots.get_mut(volume_index).ok_or(FormatError::InvalidArchive("authenticated volume index is out of range"))?;
+            *slot = Some(source);
+            report.accepted.push(OpenedVolume { input_index, volume_index: parsed.volume_header.volume_index });
 
             if first.is_none() {
                 first = Some(parsed);
             }
         }
 
-        let first = first.ok_or(FormatError::InvalidArchive("no volumes supplied"))?;
-        let manifest_footer = manifest_authority.ok_or(match first_manifest_footer_error {
-            Some(err) => err,
-            None => FormatError::InvalidArchive("no verified ManifestFooter found"),
+        let first = first.ok_or_else(|| {
+            rejected_primary.map(|(_, cause)| cause).or_else(|| report.open_failure()).unwrap_or(FormatError::InvalidArchive("no volumes supplied"))
         })?;
-        let authority_volume_header = manifest_authority_volume_header.ok_or(FormatError::InvalidArchive("no verified ManifestFooter found"))?;
-        let authority_volume_trailer = manifest_authority_volume_trailer.ok_or(FormatError::InvalidArchive("no verified ManifestFooter found"))?;
-        let observed_volume_count = u32::try_from(seen_volume_indexes.len()).map_err(|_| FormatError::InvalidArchive("volume count overflow"))?;
-        let missing_volume_count =
-            first.crypto_header.stripe_width.checked_sub(observed_volume_count).ok_or(FormatError::InvalidArchive("volume count overflow"))?;
-        if missing_volume_count > first.crypto_header.volume_loss_tolerance as u32 {
-            return Err(FormatError::InvalidArchive("missing volume count exceeds volume_loss_tolerance"));
+        report.volume_loss_tolerance = first.crypto_header.volume_loss_tolerance;
+        report.missing_volume_indexes = lazy_volume_slots.iter().enumerate().filter_map(|(index, source)| source.is_none().then_some(index as u32)).collect();
+        let (manifest_footer, authority_volume_header, authority_volume_trailer) =
+            manifest_authority.ok_or(first_manifest_footer_error.unwrap_or(FormatError::InvalidArchive("no verified ManifestFooter found")))?;
+        if mode != SeekableVolumeMode::Salvage && report.exceeds_tolerance() {
+            return Err(FormatError::InvalidArchive("missing volume count exceeds volume_loss_tolerance").into());
         }
+        let observed_volume_count = report.accepted.len() as u32;
 
         let mut blocks = BTreeMap::new();
         let sidecar = if let Some(bytes) = bootstrap_sidecar {
@@ -1478,7 +1446,7 @@ impl OpenedArchive {
             sidecar.require_sections_for(BootstrapSidecarUse::SeekableAssist, &first.crypto_header)?;
             if let Some(sidecar_manifest) = &sidecar.manifest_footer {
                 if !manifest_bootstrap_fields_match(&manifest_footer, sidecar_manifest) {
-                    return Err(FormatError::InvalidArchive("bootstrap sidecar conflicts with terminal ManifestFooter"));
+                    return Err(FormatError::InvalidArchive("bootstrap sidecar conflicts with terminal ManifestFooter").into());
                 }
             }
             Some((bytes, sidecar))
@@ -1507,12 +1475,13 @@ impl OpenedArchive {
         let lazy_source = Arc::new(SeekableBlockSource { stripe_width: first.crypto_header.stripe_width, volumes: lazy_volume_slots });
         let block_provider = OpenedBlockProvider { memory_blocks: &blocks, lazy_blocks: Some(lazy_source.as_ref()) };
         let limits = metadata_limits(&first.crypto_header);
-        let index_root_plaintext = load_metadata_object_from_parts(
+        let index_root = load_metadata_object_from_parts(
             &block_provider,
             ObjectLoadContext::index_root(&first.volume_header, &first.crypto_header, &first.subkeys, index_root_extent_from_manifest(&manifest_footer)),
             manifest_footer.index_root_decompressed_size,
-        )?;
-        let index_root = IndexRoot::parse(&index_root_plaintext, first.crypto_header.has_dictionary != 0, limits)?;
+        )
+        .and_then(|plaintext| IndexRoot::parse(&plaintext, first.crypto_header.has_dictionary != 0, limits))
+        .map_err(|cause| SeekableOpenError { stage: SeekableOpenStage::IndexRoot, cause })?;
         if first.crypto_header.has_dictionary != 0 {
             if let Some((sidecar_bytes, sidecar)) = &sidecar {
                 if let Some((offset, length)) = sidecar.dictionary_records_section {
@@ -1533,7 +1502,8 @@ impl OpenedArchive {
             }
         }
         let block_provider = OpenedBlockProvider { memory_blocks: &blocks, lazy_blocks: Some(lazy_source.as_ref()) };
-        let payload_dictionary = load_archive_dictionary(&block_provider, &first.subkeys, &first.volume_header, &first.crypto_header, &index_root)?;
+        let payload_dictionary = load_archive_dictionary(&block_provider, &first.subkeys, &first.volume_header, &first.crypto_header, &index_root)
+            .map_err(|cause| SeekableOpenError { stage: SeekableOpenStage::Dictionary, cause })?;
 
         Ok(Self {
             options,
@@ -1580,19 +1550,8 @@ impl OpenedArchive {
         let crypto_len = volume_header.crypto_header_length as usize;
         let crypto_bytes = slice(bytes, crypto_start, crypto_len, "CryptoHeader")?;
         let parsed_crypto = CryptoHeader::parse(crypto_bytes, volume_header.crypto_header_length)?;
-        let subkeys = subkeys_for_open(Some(master_key), parsed_crypto.fixed.aead_algo, &volume_header.archive_uuid, &volume_header.session_id)?;
-        verify_integrity_tag(
-            HmacDomain::CryptoHeader,
-            parsed_crypto.fixed.aead_algo,
-            volume_header.volume_format_rev,
-            Some(&subkeys.mac_key),
-            &volume_header.archive_uuid,
-            &volume_header.session_id,
-            parsed_crypto.hmac_covered_bytes,
-            &parsed_crypto.header_hmac,
-        )?;
-        parsed_crypto.validate_extension_semantics()?;
-        reject_unsupported_raw_stream_profile(&parsed_crypto.extensions)?;
+        let subkeys = authenticate_crypto_header(&volume_header, &parsed_crypto, master_key)?;
+        validate_seekable_crypto_extensions(&parsed_crypto)?;
         validate_bootstrap_single_volume_input(&volume_header, &parsed_crypto.fixed)?;
         validate_crypto_class_parity_exactness(&parsed_crypto.fixed)?;
 
@@ -2026,35 +1985,21 @@ impl OpenedArchive {
     }
 
     pub fn extract_file_to(&self, path: &str, root: &std::path::Path, options: SafeExtractionOptions) -> Result<Option<Vec<MetadataDiagnostic>>, FormatError> {
-        let normalized = normalize_lookup_file_path(path, self.crypto_header.max_path_length)?;
-        let normalized_path = std::str::from_utf8(&normalized).map_err(|_| FormatError::UnsafeArchivePath)?.to_owned();
         let shards = self.load_all_index_shards()?;
-        let winners = final_index_entry_winners(&shards)?;
-        let Some(requested) = winners.get(&normalized_path).copied() else {
+        let selection = self.select_index_entries(&shards, [path], IndexedRestoreMode::Ordinary)?;
+        if !selection.missing_paths.is_empty() {
             return Ok(None);
-        };
-        // Index metadata carries `kind` and `link_target`, so this decodes nothing:
-        // decoding the member here would load, decrypt and decompress its whole
-        // envelope and materialize the file data, which the restore below redoes.
-        let requested_entry = archive_index_entry_from_loaded_file(&shards[requested.shard_index], requested.file_index)?;
-        let mut entries = Vec::with_capacity(2);
-        if requested_entry.kind == TarEntryKind::Hardlink {
-            let target = requested_entry.link_target.ok_or(FormatError::InvalidArchive("hardlink target is missing"))?;
-            let target_entry = winners.get(&target).copied().ok_or(FormatError::InvalidArchive("hardlink target is absent from the final index"))?;
-            entries.push((target, target_entry));
         }
-        entries.push((normalized_path.clone(), requested));
-        let restored = self.extract_winning_index_entries_to(&shards, entries, root, options, 1)?;
-        if let Some(outcome) = restored
-            .entry_outcomes
-            .iter()
-            .find(|outcome| matches!(outcome.disposition, ArchiveEntryDisposition::Skipped | ArchiveEntryDisposition::FailedEntry))
-        {
-            return Err(outcome.format_error.unwrap_or(FormatError::FilesystemExtractionFailed("selected archive entry could not be restored")));
+        let normalized_path = selection.requested.into_iter().next().expect("requested one path");
+        let result = self.extract_winning_index_entries_to(&shards, selection.entries, root, options, 1, IndexedRestoreMode::Ordinary)?;
+        if let Some(error) = result.report.first_entry_error() {
+            return Err(error);
         }
-        restored
+        result
+            .report
             .restored
             .into_iter()
+            .chain(result.policy_skips)
             .find_map(|(entry_path, diagnostics)| (entry_path == normalized_path).then_some(diagnostics))
             .map(Some)
             .ok_or(FormatError::InvalidArchive("selected restore result is missing"))
@@ -2067,10 +2012,8 @@ impl OpenedArchive {
         jobs: usize,
     ) -> Result<Vec<(String, Vec<MetadataDiagnostic>)>, FormatError> {
         let report = self.extract_indexed_files_report_to(root, options, jobs)?;
-        if let Some(outcome) =
-            report.entry_outcomes.iter().find(|outcome| matches!(outcome.disposition, ArchiveEntryDisposition::Skipped | ArchiveEntryDisposition::FailedEntry))
-        {
-            return Err(outcome.format_error.unwrap_or(FormatError::FilesystemExtractionFailed("one or more archive entries could not be restored")));
+        if let Some(error) = report.first_entry_error() {
+            return Err(error);
         }
         Ok(report.restored)
     }
@@ -2085,9 +2028,20 @@ impl OpenedArchive {
             return Err(FormatError::ReaderUnsupported("jobs must be at least 1"));
         }
         let shards = self.load_all_index_shards()?;
-        let mut entries = final_index_entry_winners(&shards)?.into_iter().collect::<Vec<_>>();
+        self.extract_indexed_files_with_shards(&shards, root, options, jobs, IndexedRestoreMode::Ordinary)
+    }
+
+    fn extract_indexed_files_with_shards(
+        &self,
+        shards: &[IndexShard],
+        root: &Path,
+        options: SafeExtractionOptions,
+        jobs: usize,
+        mode: IndexedRestoreMode,
+    ) -> Result<ExtractedFilesReport, FormatError> {
+        let mut entries = final_index_entry_winners(shards)?.into_iter().collect::<Vec<_>>();
         entries.sort_by_key(|(_, entry)| entry.start);
-        self.extract_winning_index_entries_to(&shards, entries, root, options, jobs)
+        self.extract_winning_index_entries_to(shards, entries, root, options, jobs, mode).map(|result| result.report)
     }
 
     /// Restore a selected final-view path set after preflighting it as one graph.
@@ -2103,10 +2057,8 @@ impl OpenedArchive {
         jobs: usize,
     ) -> Result<Vec<(String, Vec<MetadataDiagnostic>)>, FormatError> {
         let report = self.extract_selected_files_report_to(paths, root, options, jobs)?;
-        if let Some(outcome) =
-            report.entry_outcomes.iter().find(|outcome| matches!(outcome.disposition, ArchiveEntryDisposition::Skipped | ArchiveEntryDisposition::FailedEntry))
-        {
-            return Err(outcome.format_error.unwrap_or(FormatError::FilesystemExtractionFailed("one or more archive entries could not be restored")));
+        if let Some(error) = report.first_entry_error() {
+            return Err(error);
         }
         Ok(report.restored)
     }
@@ -2122,33 +2074,83 @@ impl OpenedArchive {
             return Err(FormatError::ReaderUnsupported("jobs must be at least 1"));
         }
 
-        let shards = self.load_all_index_shards()?;
-        let winners = final_index_entry_winners(&shards)?;
+        self.prepare_selected_file_extraction(paths)?.extract_to(root, options, jobs)
+    }
+
+    /// Resolve requested filesystem paths once for validation and extraction.
+    pub fn prepare_selected_file_extraction(&self, paths: &[String]) -> Result<SelectedFileExtraction<'_>, FormatError> {
+        self.prepare_selected_file_extraction_with_shards(paths, self.load_all_index_shards()?, IndexedRestoreMode::Ordinary)
+    }
+
+    fn prepare_selected_file_extraction_with_shards(
+        &self,
+        paths: &[String],
+        shards: Vec<IndexShard>,
+        mode: IndexedRestoreMode,
+    ) -> Result<SelectedFileExtraction<'_>, FormatError> {
+        let selection = self.select_index_entries(&shards, paths.iter().map(String::as_str), mode)?;
+        Ok(SelectedFileExtraction { archive: self, shards, selection, mode })
+    }
+
+    fn select_index_entries<'a>(
+        &self,
+        shards: &[IndexShard],
+        paths: impl IntoIterator<Item = &'a str>,
+        mode: IndexedRestoreMode,
+    ) -> Result<IndexedFileSelection, FormatError> {
+        let winners = final_index_entry_winners(shards)?;
         let mut selected = BTreeMap::new();
+        let mut missing_paths = Vec::new();
         for path in paths {
             let normalized = normalize_lookup_file_path(path, self.crypto_header.max_path_length)?;
-            let normalized = std::str::from_utf8(&normalized).map_err(|_| FormatError::UnsafeArchivePath)?.to_owned();
-            let entry = winners.get(&normalized).copied().ok_or(FormatError::ReaderUnsupported("selected archive path is absent from the final index"))?;
+            let normalized = String::from_utf8(normalized).map_err(|_| FormatError::UnsafeArchivePath)?;
+            let Some(&entry) = winners.get(&normalized) else {
+                missing_paths.push(path.to_owned());
+                continue;
+            };
             selected.insert(normalized, entry);
         }
-
-        // `kind` and `link_target` both live in the shard's FileEntry, so this scan
-        // reads index metadata only. Decoding the member instead would load, decrypt
-        // and decompress the whole envelope it lives in -- once per selected path.
-        let requested = selected.iter().map(|(path, entry)| (path.clone(), *entry)).collect::<Vec<_>>();
-        for (_, entry) in requested {
-            let index_entry = archive_index_entry_from_loaded_file(&shards[entry.shard_index], entry.file_index)?;
-            if index_entry.kind != TarEntryKind::Hardlink {
-                continue;
-            }
-            let target = index_entry.link_target.ok_or(FormatError::InvalidArchive("hardlink target is missing"))?;
-            let target_entry = winners.get(&target).copied().ok_or(FormatError::InvalidArchive("hardlink target is absent from the final index"))?;
-            selected.entry(target).or_insert(target_entry);
+        if mode == IndexedRestoreMode::Ordinary && !missing_paths.is_empty() {
+            return Ok(IndexedFileSelection { requested: BTreeSet::new(), entries: Vec::new(), missing_paths, entry_outcomes: Vec::new() });
         }
 
-        let mut entries = selected.into_iter().collect::<Vec<_>>();
+        let mut entry_outcomes = missing_paths
+            .iter()
+            .map(|path| {
+                ArchiveEntryOutcome::from_error(
+                    path.clone(),
+                    ArchiveEntryStage::SelectEntry,
+                    ArchiveEntryDisposition::FailedEntry,
+                    FormatError::ArchivePathNotFound,
+                )
+            })
+            .collect::<Vec<_>>();
+        let requested = selected.keys().cloned().collect::<BTreeSet<_>>();
+        // Index metadata provides the canonical target without decoding payloads.
+        let mut dependencies = BTreeMap::new();
+        let mut entries = Vec::with_capacity(selected.len());
+        for (path, entry) in selected {
+            let index_entry = archive_index_entry_from_loaded_file(&shards[entry.shard_index], entry.file_index)?;
+            if index_entry.kind == TarEntryKind::Hardlink {
+                let target = index_entry.link_target.ok_or(FormatError::InvalidArchive("hardlink target is missing"))?;
+                let Some(&target_entry) = winners.get(&target) else {
+                    let error = FormatError::InvalidArchive("hardlink target is absent from the final index");
+                    if mode == IndexedRestoreMode::Ordinary {
+                        return Err(error);
+                    }
+                    entry_outcomes.push(ArchiveEntryOutcome::from_error(path, ArchiveEntryStage::SelectEntry, ArchiveEntryDisposition::FailedEntry, error));
+                    continue;
+                };
+                if !requested.contains(&target) {
+                    dependencies.insert(target, target_entry);
+                }
+            }
+            entries.push((path, entry));
+        }
+
+        entries.extend(dependencies);
         entries.sort_by_key(|(_, entry)| entry.start);
-        self.extract_winning_index_entries_to(&shards, entries, root, options, jobs)
+        Ok(IndexedFileSelection { requested, entries, missing_paths, entry_outcomes })
     }
 
     pub fn verify(&self) -> Result<(), FormatError> {
@@ -2815,7 +2817,7 @@ impl OpenedArchive {
         root: &std::path::Path,
         options: SafeExtractionOptions,
         scratch: &mut PayloadReadScratch,
-    ) -> Result<Vec<MetadataDiagnostic>, FormatError> {
+    ) -> Result<StreamedEntryRestore, FormatError> {
         let file = shard.files.get(file_index).ok_or(FormatError::InvalidArchive("FileEntry index out of bounds"))?;
         self.validate_total_extraction_size(file.file_data_size)?;
         let expected_path = shard.file_path(file_index).ok_or(FormatError::InvalidArchive("FileEntry path is missing"))?;
@@ -2832,7 +2834,7 @@ impl OpenedArchive {
             options,
             &mut reader,
         )
-        .map_err(format_error_from_extract_error)
+        .map_err(ExtractError::into_format_error)
     }
 
     fn extract_winning_index_entries_to(
@@ -2842,9 +2844,10 @@ impl OpenedArchive {
         root: &std::path::Path,
         options: SafeExtractionOptions,
         jobs: usize,
-    ) -> Result<ExtractedFilesReport, FormatError> {
+        mode: IndexedRestoreMode,
+    ) -> Result<IndexedRestoreResult, FormatError> {
         if entries.is_empty() {
-            return Ok(ExtractedFilesReport { restored: Vec::new(), entry_outcomes: Vec::new(), operation_outcome: crate::format::OperationOutcome::Complete });
+            return Ok(IndexedRestoreResult::new(Vec::new(), Vec::new(), Vec::new()));
         }
         let decoded: Vec<Result<OwnedTarMember, FormatError>> = parallel_map_ref_with_state(
             &entries,
@@ -2860,13 +2863,9 @@ impl OpenedArchive {
         for ((path, entry), decoded) in entries.into_iter().zip(decoded) {
             match decoded {
                 Ok(member) => ready.push((path, entry, member)),
-                Err(error) => entry_outcomes.push(ArchiveEntryOutcome {
-                    archive_path: path,
-                    stage: ArchiveEntryStage::DecodeEntry,
-                    disposition: ArchiveEntryDisposition::FailedEntry,
-                    cause: error.to_string(),
-                    format_error: Some(error),
-                }),
+                Err(error) => {
+                    entry_outcomes.push(ArchiveEntryOutcome::from_error(path, ArchiveEntryStage::DecodeEntry, ArchiveEntryDisposition::FailedEntry, error))
+                }
             }
         }
         let case_insensitive_paths = extraction_filesystem_is_case_insensitive(root)?;
@@ -2878,13 +2877,18 @@ impl OpenedArchive {
                     selected_paths.insert(key, &candidate.2);
                     accepted[index] = true;
                 }
-                Err(error @ (FormatError::UnsafeArchivePath | FormatError::UnsafeOverwrite)) => entry_outcomes.push(ArchiveEntryOutcome {
-                    archive_path: candidate.0.clone(),
-                    stage: ArchiveEntryStage::Destination,
-                    disposition: ArchiveEntryDisposition::Skipped,
-                    cause: error.to_string(),
-                    format_error: Some(error),
-                }),
+                Err(error @ (FormatError::UnsafeArchivePath | FormatError::UnsafeOverwrite)) => entry_outcomes.push(ArchiveEntryOutcome::from_error(
+                    candidate.0.clone(),
+                    ArchiveEntryStage::Destination,
+                    ArchiveEntryDisposition::Skipped,
+                    error,
+                )),
+                Err(error @ FormatError::ReaderUnsupported(_)) if mode == IndexedRestoreMode::Salvage => entry_outcomes.push(ArchiveEntryOutcome::from_error(
+                    candidate.0.clone(),
+                    ArchiveEntryStage::RestoreMetadata,
+                    ArchiveEntryDisposition::FailedEntry,
+                    error,
+                )),
                 Err(error) => return Err(error),
             }
         }
@@ -2893,41 +2897,25 @@ impl OpenedArchive {
             if !accepted[index] || candidate.2.kind != TarEntryKind::Hardlink {
                 continue;
             }
-            let target_path = candidate.2.link_target.as_deref().unwrap_or_default();
-            let target_key = crate::tar_model::restore_path_collision_key(target_path, case_insensitive_paths);
-            let target = selected_paths.get(&target_key).copied();
-            let target_matches = target.is_some_and(|target| {
-                target.kind == TarEntryKind::Regular
-                    && !target.reparse_placeholder
-                    && candidate
-                        .2
-                        .v45_metadata
-                        .as_ref()
-                        .zip(target.v45_metadata.as_ref())
-                        .is_some_and(|(alias, target)| alias.portable_mirror == target.portable_mirror)
-            });
-            if !target_matches {
-                unresolved_hardlinks.push((index, crate::tar_model::restore_path_collision_key(&candidate.2.path, case_insensitive_paths)));
+            if let Err(error) = validate_owned_hardlink_target(&candidate.2, &selected_paths, case_insensitive_paths) {
+                let key = crate::tar_model::restore_path_collision_key(&candidate.2.path, case_insensitive_paths);
+                unresolved_hardlinks.push((index, key, error));
             }
         }
-        for (index, key) in unresolved_hardlinks {
+        for (index, key, error) in unresolved_hardlinks {
             accepted[index] = false;
             selected_paths.remove(&key);
-            let error = FormatError::InvalidArchive("hardlink target was not restorable");
-            entry_outcomes.push(ArchiveEntryOutcome {
-                archive_path: ready[index].0.clone(),
-                stage: ArchiveEntryStage::DecodeEntry,
-                disposition: ArchiveEntryDisposition::FailedEntry,
-                cause: error.to_string(),
-                format_error: Some(error),
-            });
+            entry_outcomes.push(ArchiveEntryOutcome::from_error(
+                ready[index].0.clone(),
+                ArchiveEntryStage::DecodeEntry,
+                ArchiveEntryDisposition::FailedEntry,
+                error,
+            ));
         }
         drop(selected_paths);
         let safe_entries = ready.into_iter().zip(accepted).filter_map(|(candidate, accepted)| accepted.then_some(candidate)).collect::<Vec<_>>();
         if safe_entries.is_empty() {
-            let operation_outcome =
-                if entry_outcomes.is_empty() { crate::format::OperationOutcome::Complete } else { crate::format::OperationOutcome::Partial };
-            return Ok(ExtractedFilesReport { restored: Vec::new(), entry_outcomes, operation_outcome });
+            return Ok(IndexedRestoreResult::new(Vec::new(), entry_outcomes, Vec::new()));
         }
         let ready = safe_entries;
         let cap = total_extraction_size_cap(self.options, self.observed_archive_bytes);
@@ -2958,6 +2946,8 @@ impl OpenedArchive {
         let mut planned = ready;
         planned.sort_by(|left, right| restore_phase(&left.2).cmp(&restore_phase(&right.2)).then_with(|| left.2.path.cmp(&right.2.path)));
         let mut restored = Vec::with_capacity(planned.len());
+        let mut policy_skips = Vec::new();
+        let mut published_regular_paths = BTreeSet::new();
         let mut phase_start = 0;
         while phase_start < planned.len() {
             let current_phase = restore_phase(&planned[phase_start].2);
@@ -2966,39 +2956,48 @@ impl OpenedArchive {
                 phase_end += 1;
             }
             let phase_entries = &planned[phase_start..phase_end];
-            let phase_results: Vec<Result<Vec<MetadataDiagnostic>, FormatError>> = if current_phase == 4 || phase_entries.len() <= 1 {
-                let mut scratch = PayloadReadScratch::new(self)?;
-                phase_entries
-                    .iter()
-                    .map(|(_, entry, _)| {
-                        let shard = &shards[entry.shard_index];
-                        Ok(self.stream_loaded_file_to_path(shard, entry.file_index, root, options, &mut scratch))
-                    })
-                    .collect::<Result<Vec<_>, FormatError>>()?
-            } else {
-                parallel_map_ref_with_state(
-                    phase_entries,
-                    jobs,
-                    || PayloadReadScratch::new(self),
-                    |scratch, (_, entry, _)| {
-                        let shard = &shards[entry.shard_index];
-                        Ok(self.stream_loaded_file_to_path(shard, entry.file_index, root, options, scratch))
-                    },
-                )?
+            let restore_entry = |scratch: &mut PayloadReadScratch, (_, entry, member): &(String, WinningIndexEntry, OwnedTarMember)| {
+                if member.kind == TarEntryKind::Hardlink {
+                    let target = member.link_target.as_deref().ok_or(FormatError::InvalidArchive("hardlink target is missing"))?;
+                    let target_key = crate::tar_model::restore_path_collision_key(target, case_insensitive_paths);
+                    if !published_regular_paths.contains(&target_key) {
+                        return Err(FormatError::ReaderUnsupported("hardlink target was not restored"));
+                    }
+                }
+                let shard = &shards[entry.shard_index];
+                self.stream_loaded_file_to_path(shard, entry.file_index, root, options, scratch)
             };
-            for ((path, _, _), result) in phase_entries.iter().zip(phase_results) {
+            let phase_results = if current_phase == 4 || phase_entries.len() <= 1 {
+                let mut scratch = PayloadReadScratch::new(self)?;
+                phase_entries.iter().map(|entry| restore_entry(&mut scratch, entry)).collect::<Vec<_>>()
+            } else {
+                parallel_map_ref_with_state(phase_entries, jobs, || PayloadReadScratch::new(self), |scratch, entry| Ok(restore_entry(scratch, entry)))?
+            };
+            for ((path, _, member), result) in phase_entries.iter().zip(phase_results) {
                 match result {
-                    Ok(diagnostics) => restored.push((path.clone(), diagnostics)),
-                    Err(error @ FormatError::FilesystemExtractionFailed(_)) => return Err(error),
-                    Err(error) => {
-                        let destination_refusal = matches!(error, FormatError::UnsafeArchivePath | FormatError::UnsafeOverwrite);
+                    Ok(StreamedEntryRestore::Restored(diagnostics)) => {
+                        if member.kind == TarEntryKind::Regular && !member.reparse_placeholder {
+                            published_regular_paths.insert(crate::tar_model::restore_path_collision_key(&member.path, case_insensitive_paths));
+                        }
+                        restored.push((path.clone(), diagnostics));
+                    }
+                    Ok(StreamedEntryRestore::Skipped { reason, diagnostics }) => {
+                        policy_skips.push((path.clone(), diagnostics));
                         entry_outcomes.push(ArchiveEntryOutcome {
                             archive_path: path.clone(),
-                            stage: if destination_refusal { ArchiveEntryStage::Destination } else { ArchiveEntryStage::RestoreMetadata },
-                            disposition: if destination_refusal { ArchiveEntryDisposition::Skipped } else { ArchiveEntryDisposition::FailedEntry },
-                            cause: error.to_string(),
-                            format_error: Some(error),
-                        })
+                            stage: ArchiveEntryStage::RestoreMetadata,
+                            disposition: ArchiveEntryDisposition::Skipped,
+                            cause: reason.to_owned(),
+                            format_error: None,
+                        });
+                    }
+                    Err(error @ FormatError::FilesystemExtractionFailed(_)) if mode == IndexedRestoreMode::Ordinary => return Err(error),
+                    Err(error) => {
+                        let destination_refusal = matches!(error, FormatError::UnsafeArchivePath | FormatError::UnsafeOverwrite);
+                        let destination_failed = destination_refusal || matches!(error, FormatError::FilesystemExtractionFailed(_));
+                        let stage = if destination_failed { ArchiveEntryStage::Destination } else { ArchiveEntryStage::RestoreMetadata };
+                        let disposition = if destination_refusal { ArchiveEntryDisposition::Skipped } else { ArchiveEntryDisposition::FailedEntry };
+                        entry_outcomes.push(ArchiveEntryOutcome::from_error(path.clone(), stage, disposition, error));
                     }
                 }
             }
@@ -3013,7 +3012,17 @@ impl OpenedArchive {
                     continue;
                 }
                 let metadata = member.v45_metadata.as_ref().ok_or(FormatError::InvalidArchive("revision-45 member metadata is missing"))?;
-                replay_windows_descendant_metadata(root, &member.path, member.kind, metadata, options, diagnostics)?;
+                if let Err(error) = replay_windows_descendant_metadata(root, &member.path, member.kind, metadata, options, diagnostics) {
+                    if mode == IndexedRestoreMode::Ordinary {
+                        return Err(error);
+                    }
+                    entry_outcomes.push(ArchiveEntryOutcome::from_error(
+                        path.clone(),
+                        ArchiveEntryStage::RestoreMetadata,
+                        ArchiveEntryDisposition::RestoredWithDegradation,
+                        error,
+                    ));
+                }
             }
             restored = planned.iter().filter_map(|(path, _, _)| diagnostics_by_path.remove(path).map(|diagnostics| (path.clone(), diagnostics))).collect();
         }
@@ -3048,8 +3057,7 @@ impl OpenedArchive {
                 });
             }
         }
-        let operation_outcome = if entry_outcomes.is_empty() { crate::format::OperationOutcome::Complete } else { crate::format::OperationOutcome::Partial };
-        Ok(ExtractedFilesReport { restored, entry_outcomes, operation_outcome })
+        Ok(IndexedRestoreResult::new(restored, entry_outcomes, policy_skips))
     }
 
     fn auxiliary_is_restored(class: crate::entry_metadata::RestoreClass, options: SafeExtractionOptions) -> bool {
@@ -3092,7 +3100,7 @@ impl OpenedArchive {
                     max_path_length: self.crypto_header.max_path_length,
                 },
             )
-            .map_err(format_error_from_extract_error)?;
+            .map_err(ExtractError::into_format_error)?;
             return Ok(OwnedTarMember {
                 path: member.path,
                 kind: member.kind,
@@ -3538,13 +3546,6 @@ pub(crate) fn envelope_by_index(shard: &IndexShard, envelope_index: u64) -> Resu
         .binary_search_by_key(&envelope_index, |entry| entry.envelope_index)
         .map(|idx| &shard.envelopes[idx])
         .map_err(|_| FormatError::InvalidArchive("FrameEntry references missing EnvelopeEntry"))
-}
-
-pub(crate) fn format_error_from_extract_error(err: ExtractError) -> FormatError {
-    match err {
-        ExtractError::Format(err) => err,
-        ExtractError::Output(_) => FormatError::FilesystemExtractionFailed("failed to write regular file"),
-    }
 }
 
 pub(crate) fn final_index_entry_winners(shards: &[IndexShard]) -> Result<BTreeMap<String, WinningIndexEntry>, FormatError> {

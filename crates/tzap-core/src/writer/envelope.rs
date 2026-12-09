@@ -389,12 +389,7 @@ pub(crate) fn build_crypto_header(
         .and_then(|value| value.checked_add(CRYPTO_EXTENSION_HEADER_LEN))
         .and_then(|value| value.checked_add(CRYPTO_HEADER_HMAC_LEN))
         .ok_or(FormatError::WriterUnsupported("CryptoHeader length overflow"))?;
-    let kdf_algo = match kdf_params {
-        KdfParams::None => KdfAlgo::None,
-        KdfParams::Raw => KdfAlgo::Raw,
-        KdfParams::Argon2id { .. } => KdfAlgo::Argon2id,
-        KdfParams::RecipientWrap { .. } => KdfAlgo::RecipientWrap,
-    };
+    let kdf_algo = kdf_params.algorithm();
     match (options.aead_algo, kdf_algo) {
         (AeadAlgo::None, KdfAlgo::None) => {}
         (aead_algo, KdfAlgo::Raw | KdfAlgo::Argon2id | KdfAlgo::RecipientWrap) if aead_algo.is_encrypted() => {}

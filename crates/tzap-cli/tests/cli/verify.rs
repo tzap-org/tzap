@@ -263,7 +263,7 @@ fn cli_verify_write_repaired_writes_sibling_for_crc_erased_payload_block() {
 }
 
 #[test]
-fn cli_verify_write_repaired_writes_sibling_for_malformed_payload_block_slot() {
+fn cli_verify_write_repaired_uses_the_recovered_volume_identity() {
     let temp = tempdir().unwrap();
     let keyfile = temp.path().join("key.hex");
     let input = temp.path().join("payload.bin");
@@ -280,9 +280,12 @@ fn cli_verify_write_repaired_writes_sibling_for_malformed_payload_block_slot() {
         .assert()
         .success();
 
-    let mut archive_bytes = fs::read(&archive).unwrap();
+    let mut expected = fs::read(&archive).unwrap();
+    let mut archive_bytes = expected.clone();
     corrupt_first_record_magic_of_kind(&mut archive_bytes, BlockKind::PayloadData);
-    fs::write(&archive, archive_bytes).unwrap();
+    expected[0] ^= 1;
+    archive_bytes[0] ^= 1;
+    fs::write(&archive, &archive_bytes).unwrap();
 
     Command::cargo_bin("tzap")
         .unwrap()
@@ -293,7 +296,8 @@ fn cli_verify_write_repaired_writes_sibling_for_malformed_payload_block_slot() {
         .stdout(predicate::str::contains("wrote repaired volume copy"))
         .stdout(predicate::str::contains("sample.repaired.tzap"));
 
-    assert!(repaired.exists());
+    assert_eq!(fs::read(&repaired).unwrap(), expected);
+    assert_eq!(fs::read(&archive).unwrap(), archive_bytes);
     Command::cargo_bin("tzap")
         .unwrap()
         .args(["verify", "--keyfile", keyfile.to_str().unwrap(), repaired.to_str().unwrap()])
@@ -480,21 +484,25 @@ fn cli_verify_autodiscovers_sibling_volumes_from_middle_volume() {
         .assert()
         .success();
 
-    Command::cargo_bin("tzap")
-        .unwrap()
-        .args(["verify", "--keyfile", keyfile.to_str().unwrap(), volume_1.to_str().unwrap()])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("(3 volume(s), 1 file(s))"));
+    let alternate_case = volume_1.with_extension("TZAP");
+    for path in [&volume_1, &alternate_case].into_iter().filter(|path| path.exists()) {
+        Command::cargo_bin("tzap")
+            .unwrap()
+            .args(["verify", "--keyfile", keyfile.to_str().unwrap(), path.to_str().unwrap()])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("(3 volume(s), 1 file(s))"));
+    }
 }
 
 #[test]
-fn cli_verify_autodiscovery_recovers_when_vol000_is_damaged() {
+fn cli_verify_autodiscovery_requires_a_readable_primary_identity() {
     let temp = tempdir().unwrap();
     let keyfile = temp.path().join("key.hex");
     let input = temp.path().join("damaged-anchor.txt");
     let output_base = temp.path().join("damaged-anchor.tzap");
     let volume_0 = numbered_volume_path(&output_base, 0);
+    let volume_1 = numbered_volume_path(&output_base, 1);
 
     fs::write(&keyfile, KEY_HEX).unwrap();
     fs::write(&input, b"recover from damaged volume zero\n").unwrap();
@@ -519,7 +527,20 @@ fn cli_verify_autodiscovery_recovers_when_vol000_is_damaged() {
 
     Command::cargo_bin("tzap")
         .unwrap()
-        .args(["verify", "--keyfile", keyfile.to_str().unwrap(), volume_0.to_str().unwrap()])
+        .arg("verify")
+        .arg("--keyfile")
+        .arg(&keyfile)
+        .arg(&volume_0)
+        .assert()
+        .code(11)
+        .stderr(predicate::str::contains("pass a known surviving volume"));
+
+    Command::cargo_bin("tzap")
+        .unwrap()
+        .arg("verify")
+        .arg("--keyfile")
+        .arg(&keyfile)
+        .arg(&volume_1)
         .assert()
         .success()
         .stdout(predicate::str::contains("(2 volume(s), 1 file(s))"));

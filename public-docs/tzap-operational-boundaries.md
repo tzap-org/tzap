@@ -859,7 +859,11 @@ not truncated.
 Extraction supports `--restore content` and the default `--restore portable`.
 Content mode writes regular bytes and safe directories, skips symlinks and
 special/reparse objects, and materializes hardlink aliases as independent
-files. Portable mode additionally restores safe symlinks and hardlinks,
+files. Seekable extraction reports policy-skipped entries separately from its
+restored count. A hardlink alias requires its canonical target to be restored
+during the same extraction. If the destination already contains that target,
+use `--overwrite` to replace it or extract to a fresh directory.
+Portable mode additionally restores safe symlinks and hardlinks,
 symbolic-link mtimes through no-follow APIs, and ordinary file and post-order
 directory mode/mtime metadata. Same-OS restore applies ordinary inline and
 auxiliary xattrs, canonical Linux POSIX ACLs, modifiable Linux inode flags,
@@ -996,11 +1000,16 @@ What to do:
 
 ## Multi-volume recovery budget
 
-Recovery capacity is chosen when the archive is created. A volume can be omitted
-only when the archive was written with enough recovery budget for that loss.
+Recovery capacity is chosen when the archive is created. Ordinary extraction
+requires the volume set to stay within that budget.
 The default reader behavior is strict about identity: it authenticates each
 supplied volume, rejects duplicate authenticated `volume_index` values even when
 the bytes are identical, and does not expose a duplicate-copy recovery mode.
+When the CLI discovers siblings by filename, the volume named on the command
+line identifies the archive if its physical or terminal header is readable.
+If neither header is readable, discovery stops with `corrupt-header` (exit
+`11`). Pass a known surviving volume or list the intended survivors explicitly
+with `--volume`.
 
 Recovery modes in the current CLI/API are:
 
@@ -1014,6 +1023,12 @@ Recovery modes in the current CLI/API are:
 - Missing-volume recovery: automatic only when the number of omitted volumes is
   no greater than `volume_loss_tolerance` and the per-object FEC records can
   repair the missing shards.
+- Salvage extraction: `extract --salvage` can attempt recovery beyond
+  `volume_loss_tolerance` for encrypted, seekable volume files. It reports
+  unusable inputs and missing volume indexes. Once the required index and
+  dictionary are recovered, it restores entries that pass integrity checks
+  and satisfy the selected restore policy. It reports integrity, policy, and
+  per-entry destination failures and continues with independent entries.
 - Bit-rot repair: damaged physical headers on recovery-enabled archives, CMRA
   header/row slots, CRC-failed BlockRecords, and malformed known fixed
   BlockRecord slots are treated as erasures when an authenticated or CRC-valid
@@ -1061,6 +1076,35 @@ tzap extract \
   project/file.txt
 # exit 11: corrupt-archive, with a missing-volume diagnostic
 ```
+
+To try recovering individual files from an encrypted six-volume archive with
+two damaged volumes, give salvage a surviving volume and let it discover
+siblings:
+
+```sh
+tzap extract --salvage --keyfile project.key -C salvaged project.vol000.tzap
+```
+
+Use repeated `--volume FILE` arguments to supply the remaining volumes
+explicitly. Exit `0` means extraction completed under the selected restore
+policy, even if the archive opened beyond its loss tolerance. Exit `4` means
+extraction restored some entries and reported a partial result. If required
+metadata cannot be reconstructed, extraction reports the rejected inputs,
+known missing volume indexes, and failed stage before publishing any entries.
+Insufficient shards report `missing-volume` with exit `11`. If none
+of the requested entries can be recovered, the command reports a failed
+restore using the underlying error. Missing selected paths are reported by name
+while present paths are still attempted. If all selected paths are missing,
+the command reports `missing-archive-path` with exit `1`. Destination write failures report `io-error`
+with exit `3` when they prevent all requested entries from being restored.
+Salvage requires encrypted archive files
+and filesystem output. Plaintext archives report `unsupported-feature`
+with exit `16`. The CLI rejects stdin, `--stdout`, `--dry-run`, and
+`--bootstrap` in salvage mode.
+
+Use `--password` or `--password-stdin` for a passphrase-protected archive.
+When bit-rot recovery metadata survives, the reader can recover the passphrase
+parameters from the terminal copy of the crypto header.
 
 What to do:
 

@@ -1,31 +1,30 @@
 use super::*;
 
-use std::fs::{self};
+use std::fs;
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{anyhow, bail, Context, Result};
-use tzap_core::format::FormatError;
+use tzap_core::format::{FormatError, OperationOutcome};
 use tzap_core::reader::ArchiveIndexEntry;
 use tzap_core::{
     extract_non_seekable_stream_to_dir, extract_non_seekable_stream_to_dir_with_bootstrap_sidecar,
     extract_non_seekable_stream_to_dir_with_recipient_wrap_resolver, extract_non_seekable_stream_to_dir_with_recipient_wrap_resolver_and_bootstrap_sidecar,
-    extract_unencrypted_non_seekable_stream_to_dir, extract_unencrypted_non_seekable_stream_to_dir_with_bootstrap_sidecar, ExtractError, OpenedArchive,
-    SafeExtractionOptions,
+    extract_unencrypted_non_seekable_stream_to_dir, extract_unencrypted_non_seekable_stream_to_dir_with_bootstrap_sidecar, ExtractError, ExtractedFilesReport,
+    OpenedArchive, SafeExtractionOptions, SalvageArchive, SeekableOpenStage, VolumeOpenReport,
 };
 
 pub(crate) fn run_extract(quiet: bool, args: ExtractArgs) -> Result<()> {
+    let options = args.extraction_options();
+    if args.salvage {
+        return run_salvage(quiet, args, options);
+    }
     let ExtractArgs {
         archive,
         paths,
         directory,
         stdout,
         dry_run,
-        overwrite,
-        restore,
-        allow_degraded,
-        allow_absolute_symlinks,
-        fsync,
         password_stdin,
         password,
         keyfile,
@@ -34,6 +33,7 @@ pub(crate) fn run_extract(quiet: bool, args: ExtractArgs) -> Result<()> {
         bootstrap,
         volumes,
         jobs,
+        ..
     } = args;
 
     let reader_options = reader_options(resolve_jobs(jobs)?);
@@ -57,14 +57,6 @@ pub(crate) fn run_extract(quiet: bool, args: ExtractArgs) -> Result<()> {
             eprintln!("  mode: staged non-seekable extract-all");
             return Ok(());
         }
-        let options = SafeExtractionOptions {
-            overwrite_existing: overwrite,
-            restore_policy: restore.into(),
-            allow_degraded,
-            system_authorized: restore == CliRestorePolicy::System,
-            allow_absolute_symlinks,
-            sync_published_files: fsync,
-        };
         let bootstrap_bytes = read_optional_bootstrap_sidecar(bootstrap.as_deref())?;
         let stdin = io::stdin();
         let report = if let Some(keyfile) = keyfile.as_deref() {
@@ -124,21 +116,17 @@ pub(crate) fn run_extract(quiet: bool, args: ExtractArgs) -> Result<()> {
         return Ok(());
     }
     let selection = resolve_archive_input_paths(&archive, &volumes, bootstrap.is_none())?;
-    let opened = if let Some(recipient_key) = recipient_key.as_deref() {
-        open_selection_with_recipient_key(&selection, recipient_key, bootstrap.as_deref(), reader_options).map(|opened_selection| opened_selection.opened)
+    let credentials = load_archive_open_credentials(keyfile.as_deref(), recipient_key.as_deref(), password_stdin, password, insecure_zero_key)?;
+    let opened = open_archive_selection(&selection, credentials, bootstrap.as_deref(), reader_options)
+        .with_context(|| format!("failed to open archive {archive}"))?
+        .opened;
+    let requested_entries = if stdout || dry_run {
+        let (entries, missing_paths) = resolve_extract_index_entries(&opened, &paths)?;
+        reject_missing_extract_paths(&missing_paths)?;
+        entries
     } else {
-        let master_key = load_open_key_from_paths(keyfile.as_deref(), password_stdin, password, insecure_zero_key, &selection.paths)?;
-        open_selection_maybe_bootstrap(&selection, &master_key, bootstrap.as_deref(), reader_options)
-    }
-    .with_context(|| format!("failed to open archive {archive}"))?;
-    let (requested_entries, missing_paths) =
-        if stdout || dry_run || !paths.is_empty() { resolve_extract_index_entries(&opened, &paths)? } else { (Vec::new(), Vec::new()) };
-    if !missing_paths.is_empty() {
-        for missing in missing_paths {
-            eprintln!("missing archive path: {missing}");
-        }
-        return Err(anyhow!("missing requested archive paths"));
-    }
+        Vec::new()
+    };
     if stdout {
         let path = requested_entries[0].path.as_str();
         let mut stdout = io::stdout().lock();
@@ -165,37 +153,97 @@ pub(crate) fn run_extract(quiet: bool, args: ExtractArgs) -> Result<()> {
         return Ok(());
     }
 
-    let root = PathBuf::from(directory);
-    fs::create_dir_all(&root).with_context(|| format!("failed to create extraction directory {}", root.display()))?;
+    let selected = if paths.is_empty() { None } else { Some(opened.prepare_selected_file_extraction(&paths)?) };
+    if let Some(selected) = &selected {
+        reject_missing_extract_paths(selected.missing_paths())?;
+    }
+    let root = Path::new(&directory);
+    fs::create_dir_all(root).with_context(|| format!("failed to create extraction directory {}", root.display()))?;
+    let report = match selected {
+        Some(selected) => selected.extract_to(root, options, reader_options.jobs)?,
+        None => opened.extract_indexed_files_report_to(root, options, reader_options.jobs)?,
+    };
+    emit_extraction_report(quiet, &directory, report)
+}
+
+fn run_salvage(quiet: bool, args: ExtractArgs, options: SafeExtractionOptions) -> Result<()> {
+    let ExtractArgs { archive, paths, directory, password_stdin, password, keyfile, recipient_key, insecure_zero_key, volumes, jobs, .. } = args;
+    if archive == "-" {
+        return Err(UsageError("--salvage requires seekable archive files").into());
+    }
+    let reader_options = reader_options(resolve_jobs(jobs)?);
+    let selection = resolve_archive_input_paths(&archive, &volumes, true)?;
+    let files = open_archive_volume_files(&selection, true, |path, error| {
+        eprintln!("warning: salvage skipped volume {path}: {error}");
+    })?;
+    let readers = seekable_volume_inputs(&files, selection.autodiscovered);
+    let mut stats = RecipientWrapOpenStats::default();
+    let credentials = load_archive_open_credentials(keyfile.as_deref(), recipient_key.as_deref(), password_stdin, password, insecure_zero_key)?;
+    let opened = match credentials {
+        ArchiveOpenCredentials::Key(key) => SalvageArchive::open_with_key(readers, key.as_core_key(), reader_options),
+        ArchiveOpenCredentials::Recipient(recipient_key) => {
+            let lookup = load_recipient_private_key_lookup(recipient_key)?;
+            SalvageArchive::open_with_recipient_wrap_resolver(
+                readers,
+                |context| recipient_wrap_candidates_for_record(context, &lookup, &mut stats),
+                reader_options,
+            )
+        }
+    }
+    .map_err(|error| {
+        emit_salvage_volume_report(&files, &error.volumes);
+        if recipient_key.is_some() && error.cause.stage == SeekableOpenStage::VolumeSet {
+            recipient_wrap_open_error(error.cause.cause, &stats)
+        } else {
+            error.cause.into()
+        }
+    })
+    .with_context(|| format!("failed to open archive {archive} for salvage"))?;
+    emit_salvage_volume_report(&files, opened.volume_report());
+    let report = opened.extract_to(Path::new(&directory), &paths, options)?;
+    let nothing_recovered = report.extraction.operation_outcome == OperationOutcome::Failed;
+    let failure = report.extraction.first_entry_error();
+    emit_extraction_report(quiet, &directory, report.extraction)?;
+    if nothing_recovered {
+        return Err(failure.unwrap_or(FormatError::ReaderUnsupported("requested entries were excluded by the restore policy")))
+            .context("salvage recovered no requested entries");
+    }
+    Ok(())
+}
+
+fn emit_salvage_volume_report(files: &[ArchiveVolumeFile], volumes: &VolumeOpenReport) {
+    for rejected in &volumes.rejected {
+        eprintln!("warning: salvage skipped volume {}: {}", files[rejected.input_index].path, rejected.cause);
+    }
+    if !volumes.missing_volume_indexes.is_empty() {
+        eprintln!("warning: salvage missing volume indexes {:?} (configured loss tolerance {})", volumes.missing_volume_indexes, volumes.volume_loss_tolerance);
+    }
+}
+
+fn emit_extraction_report(quiet: bool, directory: &str, report: ExtractedFilesReport) -> Result<()> {
     let mut extracted_count = 0u64;
     let mut degraded_metadata_count = 0u64;
-    let options = SafeExtractionOptions {
-        overwrite_existing: overwrite,
-        restore_policy: restore.into(),
-        allow_degraded,
-        system_authorized: restore == CliRestorePolicy::System,
-        allow_absolute_symlinks,
-        sync_published_files: fsync,
-    };
-    let report = if paths.is_empty() {
-        opened.extract_indexed_files_report_to(&root, options, reader_options.jobs)?
-    } else {
-        opened.extract_selected_files_report_to(&paths, &root, options, reader_options.jobs)?
-    };
     for (path, diagnostics) in report.restored {
         extracted_count = extracted_count.checked_add(1).ok_or_else(|| anyhow!("extracted path count overflow"))?;
         degraded_metadata_count = degraded_metadata_count.checked_add(diagnostics.len() as u64).ok_or_else(|| anyhow!("degraded metadata count overflow"))?;
         emit_member_metadata_diagnostics(quiet, &path, &diagnostics)?;
     }
     for outcome in &report.entry_outcomes {
-        if matches!(outcome.disposition, tzap_core::format::ArchiveEntryDisposition::Skipped | tzap_core::format::ArchiveEntryDisposition::FailedEntry) {
-            eprintln!("warning: skipped {} during {}: {}", outcome.archive_path, outcome.stage, outcome.cause);
+        use tzap_core::format::ArchiveEntryDisposition;
+        match (outcome.disposition, outcome.format_error) {
+            (ArchiveEntryDisposition::Skipped | ArchiveEntryDisposition::FailedEntry, _) => {
+                eprintln!("warning: skipped {} during {}: {}", outcome.archive_path, outcome.stage, outcome.cause);
+            }
+            (ArchiveEntryDisposition::RestoredWithDegradation, Some(_)) => {
+                eprintln!("warning: restored {} with degradation during {}: {}", outcome.archive_path, outcome.stage, outcome.cause);
+            }
+            _ => {}
         }
     }
-    if report.operation_outcome == tzap_core::format::OperationOutcome::Partial {
+    if report.operation_outcome == OperationOutcome::Partial {
         mark_archive_incomplete();
     }
-    emit_success_summary(quiet, &format!("extracted {extracted_count} file(s), {degraded_metadata_count} degraded metadata items to {}", root.display()))?;
+    emit_success_summary(quiet, &format!("extracted {extracted_count} file(s), {degraded_metadata_count} degraded metadata items to {directory}"))?;
     Ok(())
 }
 
@@ -205,6 +253,7 @@ pub(crate) struct ExtractArgs {
     pub(crate) directory: String,
     pub(crate) stdout: bool,
     pub(crate) dry_run: bool,
+    pub(crate) salvage: bool,
     pub(crate) overwrite: bool,
     pub(crate) restore: CliRestorePolicy,
     pub(crate) allow_degraded: bool,
@@ -218,6 +267,19 @@ pub(crate) struct ExtractArgs {
     pub(crate) bootstrap: Option<String>,
     pub(crate) volumes: Vec<String>,
     pub(crate) jobs: Option<usize>,
+}
+
+impl ExtractArgs {
+    fn extraction_options(&self) -> SafeExtractionOptions {
+        SafeExtractionOptions {
+            overwrite_existing: self.overwrite,
+            restore_policy: self.restore.into(),
+            allow_degraded: self.allow_degraded,
+            system_authorized: self.restore == CliRestorePolicy::System,
+            allow_absolute_symlinks: self.allow_absolute_symlinks,
+            sync_published_files: self.fsync,
+        }
+    }
 }
 
 pub(crate) fn resolve_extract_index_entries(opened: &OpenedArchive, requested: &[String]) -> Result<(Vec<ArchiveIndexEntry>, Vec<String>)> {
@@ -234,6 +296,16 @@ pub(crate) fn resolve_extract_index_entries(opened: &OpenedArchive, requested: &
         }
     }
     Ok((resolved, missing))
+}
+
+fn reject_missing_extract_paths(paths: &[String]) -> Result<()> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    for path in paths {
+        eprintln!("missing archive path: {path}");
+    }
+    bail!("missing requested archive paths")
 }
 
 pub(crate) fn reject_stdout_extract_shape(stdout: bool, path_count: usize) -> Result<()> {

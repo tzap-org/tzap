@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde_json::json;
-use tzap_core::format::{FormatError, FORMAT_VERSION, READER_MAX_SUPPORTED_VOLUME_FORMAT_REV};
+use tzap_core::format::{FormatError, KdfAlgo, FORMAT_VERSION, READER_MAX_SUPPORTED_VOLUME_FORMAT_REV};
 use tzap_core::reader::{ArchiveEntry, ArchiveIndexEntry};
 use tzap_core::{ArchiveWriteError, ExtractError, MetadataDiagnostic, MetadataVerificationReport, RestorePolicy, TarEntryKind, WriterTimings};
 
@@ -471,6 +471,16 @@ pub(crate) fn classify_format_error(err: &FormatError) -> Diagnostic {
             exit_code: EXIT_CORRUPT_ARCHIVE,
             action: "verify the archive header/trailer bytes and source file path",
         },
+        FormatError::UnidentifiedDiscoveryPrimary => Diagnostic {
+            label: "corrupt-header",
+            exit_code: EXIT_CORRUPT_ARCHIVE,
+            action: "pass a known surviving volume or list the intended volumes explicitly",
+        },
+        FormatError::ArchivePathNotFound => Diagnostic {
+            label: "missing-archive-path",
+            exit_code: EXIT_GENERIC,
+            action: "use tzap list to check the available paths",
+        },
         FormatError::HmacMismatch {
             structure: "CryptoHeader",
         }
@@ -479,6 +489,16 @@ pub(crate) fn classify_format_error(err: &FormatError) -> Diagnostic {
             label: "wrong-key",
             exit_code: EXIT_WRONG_KEY,
             action: "confirm the archive key source (passphrase/raw key/recipient key)",
+        },
+        FormatError::ArchiveKeySourceMismatch { archive_kdf } => Diagnostic {
+            label: "wrong-key",
+            exit_code: EXIT_WRONG_KEY,
+            action: match archive_kdf {
+                KdfAlgo::Raw => "raw-key archives require --keyfile",
+                KdfAlgo::Argon2id => "use --password or --password-stdin",
+                KdfAlgo::RecipientWrap => "use --recipient-key",
+                KdfAlgo::None => "unencrypted archives do not use passphrase input",
+            },
         },
         FormatError::IntegrityDigestMismatch { .. } => Diagnostic {
             label: "corrupt-archive",
@@ -578,6 +598,11 @@ pub(crate) fn classify_format_error(err: &FormatError) -> Diagnostic {
             label: "unsafe-path",
             exit_code: EXIT_UNSAFE_PATH,
             action: "add --overwrite if overwriting existing files is intended",
+        },
+        FormatError::FilesystemExtractionFailed(_) => Diagnostic {
+            label: "io-error",
+            exit_code: EXIT_IO,
+            action: "check extraction destination paths and permissions",
         },
         FormatError::ReaderUnsupported(message) | FormatError::WriterUnsupported(message)
             if message.contains("bootstrap sidecar")

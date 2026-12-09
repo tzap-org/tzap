@@ -183,6 +183,8 @@ Useful flags:
 - `--stdout`: emit a single file payload to stdout
 - `--overwrite`: replace existing files
 - `--dry-run`: show what would be extracted
+- `--salvage`: recover intact entries from encrypted, seekable volumes beyond
+  the configured loss tolerance. See [salvage extraction](tzap-operational-boundaries.md#multi-volume-recovery-budget) for exit codes and supported inputs.
 - `--restore {content,portable,same-os,system}`: choose the authenticated
   metadata restore policy; defaults to `portable`
 - `--allow-degraded`: explicitly permit requested but unsupported metadata or

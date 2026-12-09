@@ -462,7 +462,9 @@ fn raw_spool_multi_volume_signer_failure_removes_temporary_archive_outputs_and_s
 }
 
 #[test]
-fn read_kdf_params_rejects_stripe_width_mismatch_before_returning_kdf() {
+fn passphrase_open_rejects_mismatched_header_stripe_width() {
+    use tzap_core::{OpenedArchive, ReaderOptions, SeekableArchiveKey};
+
     let archive = write_archive_with_kdf(
         &[RegularFile::new("file.txt", b"contents")],
         &test_master_key(),
@@ -475,9 +477,9 @@ fn read_kdf_params_rejects_stripe_width_mismatch_before_returning_kdf() {
     volume_header.stripe_width += 1;
     bytes[..VOLUME_HEADER_LEN].copy_from_slice(&volume_header.to_bytes());
 
-    let err = read_kdf_params_from_volume(&bytes).unwrap_err();
+    let err = OpenedArchive::open_seekable_inputs(vec![bytes], SeekableArchiveKey::Passphrase("unused"), None, ReaderOptions::default()).unwrap_err();
 
-    assert_eq!(err.downcast_ref::<FormatError>(), Some(&FormatError::InvalidArchive("VolumeHeader and CryptoHeader stripe_width differ")));
+    assert_eq!(err, FormatError::InvalidArchive("VolumeHeader and CryptoHeader stripe_width differ"));
 }
 
 #[test]
@@ -3100,6 +3102,7 @@ fn test_run_extract_modes_and_helpers() {
             directory: extract_dir.to_string_lossy().to_string(),
             stdout: false,
             dry_run: true,
+            salvage: false,
             overwrite: false,
             restore: commands::CliRestorePolicy::Portable,
             allow_degraded: false,
@@ -3126,6 +3129,7 @@ fn test_run_extract_modes_and_helpers() {
             directory: extract_dir.to_string_lossy().to_string(),
             stdout: true,
             dry_run: false,
+            salvage: false,
             overwrite: false,
             restore: commands::CliRestorePolicy::Portable,
             allow_degraded: false,
@@ -3152,6 +3156,7 @@ fn test_run_extract_modes_and_helpers() {
             directory: extract_dir.to_string_lossy().to_string(),
             stdout: true,
             dry_run: false,
+            salvage: false,
             overwrite: false,
             restore: commands::CliRestorePolicy::Portable,
             allow_degraded: false,
@@ -3178,6 +3183,7 @@ fn test_run_extract_modes_and_helpers() {
             directory: extract_dir.to_string_lossy().to_string(),
             stdout: false,
             dry_run: false,
+            salvage: false,
             overwrite: false,
             restore: commands::CliRestorePolicy::Portable,
             allow_degraded: false,
@@ -3204,6 +3210,7 @@ fn test_run_extract_modes_and_helpers() {
             directory: extract_dir.to_string_lossy().to_string(),
             stdout: false,
             dry_run: false,
+            salvage: false,
             overwrite: true,
             restore: commands::CliRestorePolicy::Portable,
             allow_degraded: false,
@@ -3640,6 +3647,7 @@ fn default_extract_args(archive: String, directory: String) -> ExtractArgs {
         directory,
         stdout: false,
         dry_run: false,
+        salvage: false,
         overwrite: true,
         restore: CliRestorePolicy::Portable,
         allow_degraded: false,

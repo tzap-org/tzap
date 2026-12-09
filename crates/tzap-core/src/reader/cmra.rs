@@ -8,7 +8,6 @@ use crate::format::{
     READER_MAX_CMRA_PARITY_PCT, READER_MAX_CRYPTO_HEADER_LEN, READER_MAX_KEY_WRAP_TABLE_LEN, READER_MAX_ROOT_AUTH_FOOTER_LEN, SERIALIZED_REGION_HEADER_LEN,
     VOLUME_HEADER_LEN, VOLUME_TRAILER_LEN,
 };
-use crate::raw_stream_profile::reject_unsupported_raw_stream_profile;
 use crate::wire::{
     compute_key_wrap_table_digest, CriticalMetadataImage, CriticalMetadataRecoveryHeader, CriticalMetadataRecoveryShard, CriticalRecoveryLocator, CryptoHeader,
     CryptoHeaderFixed, KeyWrapTableV1, ManifestFooter, RootAuthFooterV1, VolumeHeader, VolumeTrailer,
@@ -329,17 +328,17 @@ where
 pub(crate) fn locate_v45_terminal_authority_read_at(
     reader: &dyn ArchiveReadAt,
     len: u64,
-    master_key: &MasterKey,
+    resolve_key: &mut impl FnMut(&KdfParams) -> Result<MasterKey, FormatError>,
     options: ReaderOptions,
 ) -> Result<RecoveredTerminalAuthority, FormatError> {
     let mut candidates = Vec::new();
     if len >= CRITICAL_RECOVERY_LOCATOR_LEN as u64 {
         let final_offset = len - CRITICAL_RECOVERY_LOCATOR_LEN as u64;
-        collect_v45_locator_authority_candidate_read_at(reader, final_offset, 0, master_key, &mut candidates);
+        collect_v45_locator_authority_candidate_read_at(reader, final_offset, 0, resolve_key, &mut candidates);
     }
     if len >= LOCATOR_PAIR_LEN as u64 {
         let mirror_offset = len - LOCATOR_PAIR_LEN as u64;
-        collect_v45_locator_authority_candidate_read_at(reader, mirror_offset, 1, master_key, &mut candidates);
+        collect_v45_locator_authority_candidate_read_at(reader, mirror_offset, 1, resolve_key, &mut candidates);
     }
 
     if candidates.is_empty() {
@@ -351,9 +350,9 @@ pub(crate) fn locate_v45_terminal_authority_read_at(
         while offset < tail.len() {
             let absolute_offset = checked_u64_add(scan_start, offset as u64, "CMRA scan")?;
             if tail.get(offset..offset + 4) == Some(b"TZCL") {
-                collect_v45_locator_authority_candidate_read_at(reader, absolute_offset, 2, master_key, &mut candidates);
+                collect_v45_locator_authority_candidate_read_at(reader, absolute_offset, 2, resolve_key, &mut candidates);
             } else if tail.get(offset..offset + 4) == Some(b"TZCR") {
-                if let Ok(candidate) = parse_locatorless_cmra_authority_candidate_read_at(reader, absolute_offset, master_key) {
+                if let Ok(candidate) = parse_locatorless_cmra_authority_candidate_read_at(reader, absolute_offset, resolve_key) {
                     candidates.push(candidate);
                 }
             }
@@ -484,42 +483,19 @@ pub(crate) fn locate_v45_public_terminal_read_at(
     choose_v45_public_terminal_candidate(candidates).map(|candidate| candidate.terminal)
 }
 
-/// Recovers the terminal image's `layout_flags` without validating the public
-/// terminal, to distinguish an unsigned archive (root-auth flag clear) from a
-/// corrupt one (no recoverable image). Bounded: reads only the final/mirror
-/// critical-recovery locator and the CMRA image. Returns `Ok(None)` when no
-/// matching locator or recoverable image exists.
-pub(crate) fn public_no_key_layout_flags(reader: &dyn ArchiveReadAt, len: u64) -> Result<Option<u32>, FormatError> {
-    if len >= CRITICAL_RECOVERY_LOCATOR_LEN as u64 {
-        let final_offset = len - CRITICAL_RECOVERY_LOCATOR_LEN as u64;
-        if let Some(flags) = public_no_key_layout_flags_at(reader, final_offset, 0)? {
-            return Ok(Some(flags));
+/// Recover a terminal image through the final or mirror locator without
+/// authenticating it. Callers can use the image as a hint for discovery.
+pub(super) fn read_terminal_image_hint(reader: &dyn ArchiveReadAt, len: u64) -> Option<CriticalMetadataImage> {
+    [(CRITICAL_RECOVERY_LOCATOR_LEN, 0), (LOCATOR_PAIR_LEN, 1)].into_iter().find_map(|(distance, sequence)| {
+        let offset = len.checked_sub(distance as u64)?;
+        let raw = read_at_vec(reader, offset, CRITICAL_RECOVERY_LOCATOR_LEN, "CriticalRecoveryLocator").ok()?;
+        let locator = CriticalRecoveryLocator::parse(&raw).ok()?;
+        if locator.locator_sequence != sequence {
+            return None;
         }
-    }
-    if len >= LOCATOR_PAIR_LEN as u64 {
-        let mirror_offset = len - LOCATOR_PAIR_LEN as u64;
-        if let Some(flags) = public_no_key_layout_flags_at(reader, mirror_offset, 1)? {
-            return Ok(Some(flags));
-        }
-    }
-    Ok(None)
-}
-
-fn public_no_key_layout_flags_at(reader: &dyn ArchiveReadAt, offset: u64, expected_sequence: u32) -> Result<Option<u32>, FormatError> {
-    let Ok(raw) = read_at_vec(reader, offset, CRITICAL_RECOVERY_LOCATOR_LEN, "CriticalRecoveryLocator") else {
-        return Ok(None);
-    };
-    let Ok(locator) = CriticalRecoveryLocator::parse(&raw) else {
-        return Ok(None);
-    };
-    if locator.locator_sequence != expected_sequence {
-        return Ok(None);
-    }
-    let tuple = CmraDecoderTuple::from(locator);
-    let Ok(recovered) = recover_cmra_read_at(reader, locator.cmra_offset, Some(tuple), CmraRecoveryMode::PublicNoKey) else {
-        return Ok(None);
-    };
-    Ok(Some(recovered.image.layout_flags))
+        let tuple = CmraDecoderTuple::from(locator);
+        recover_cmra_read_at(reader, locator.cmra_offset, Some(tuple), CmraRecoveryMode::PublicNoKey).ok().map(|recovered| recovered.image)
+    })
 }
 
 pub(crate) fn collect_v45_locator_candidate(
@@ -635,7 +611,7 @@ pub(crate) fn collect_v45_locator_authority_candidate_read_at(
     reader: &dyn ArchiveReadAt,
     offset: u64,
     expected_sequence: u32,
-    master_key: &MasterKey,
+    resolve_key: &mut impl FnMut(&KdfParams) -> Result<MasterKey, FormatError>,
     candidates: &mut Vec<TerminalAuthorityCandidate>,
 ) {
     let Ok(raw) = read_at_vec(reader, offset, CRITICAL_RECOVERY_LOCATOR_LEN, "CriticalRecoveryLocator") else {
@@ -647,7 +623,7 @@ pub(crate) fn collect_v45_locator_authority_candidate_read_at(
     if expected_sequence <= 1 && locator.locator_sequence != expected_sequence {
         return;
     }
-    if let Ok(candidate) = parse_locator_cmra_authority_candidate_read_at(reader, offset, locator, master_key) {
+    if let Ok(candidate) = parse_locator_cmra_authority_candidate_read_at(reader, offset, locator, resolve_key) {
         candidates.push(candidate);
     }
 }
@@ -912,7 +888,7 @@ pub(crate) fn parse_locator_cmra_authority_candidate_read_at(
     reader: &dyn ArchiveReadAt,
     locator_offset: u64,
     locator: CriticalRecoveryLocator,
-    master_key: &MasterKey,
+    resolve_key: &mut impl FnMut(&KdfParams) -> Result<MasterKey, FormatError>,
 ) -> Result<TerminalAuthorityCandidate, FormatError> {
     let tuple = CmraDecoderTuple::from(locator);
     validate_cmra_decoder_tuple(tuple)?;
@@ -931,7 +907,7 @@ pub(crate) fn parse_locator_cmra_authority_candidate_read_at(
     validate_locator_image_boundary(locator, &recovered.image)?;
     validate_cmra_identity_hints(recovered.header_hints, Some(CmraIdentityHints::from(locator)), &recovered.image)?;
     let cmra_length = recovered.cmra_length;
-    let authority = validate_recovered_terminal_authority(recovered.image, recovered.tuple, master_key, false)?;
+    let authority = validate_recovered_terminal_authority_with_key(recovered.image, recovered.tuple, resolve_key, false)?;
     Ok(TerminalAuthorityCandidate {
         authority,
         anchor: to_usize(checked_u64_add(locator_offset, CRITICAL_RECOVERY_LOCATOR_LEN as u64, "locator anchor overflow")?, "locator anchor overflow")?,
@@ -1136,7 +1112,7 @@ where
 pub(crate) fn parse_locatorless_cmra_authority_candidate_read_at(
     reader: &dyn ArchiveReadAt,
     cmra_offset: u64,
-    master_key: &MasterKey,
+    resolve_key: &mut impl FnMut(&KdfParams) -> Result<MasterKey, FormatError>,
 ) -> Result<TerminalAuthorityCandidate, FormatError> {
     let recovered = recover_cmra_read_at(reader, cmra_offset, None, CmraRecoveryMode::KeyHolding)?;
     if recovered.image.body_bytes_before_cmra != cmra_offset {
@@ -1148,7 +1124,7 @@ pub(crate) fn parse_locatorless_cmra_authority_candidate_read_at(
     }
     validate_cmra_identity_hints(recovered.header_hints, None, &recovered.image)?;
     let cmra_length = recovered.cmra_length;
-    let authority = validate_recovered_terminal_authority(recovered.image, recovered.tuple, master_key, true)?;
+    let authority = validate_recovered_terminal_authority_with_key(recovered.image, recovered.tuple, resolve_key, true)?;
     Ok(TerminalAuthorityCandidate {
         authority,
         anchor: to_usize(checked_u64_add(cmra_offset, cmra_length, "CMRA anchor overflow")?, "CMRA anchor overflow")?,
@@ -1612,27 +1588,23 @@ pub(crate) fn validate_recovered_terminal_authority(
     master_key: &MasterKey,
     require_cmra_boundary_magic: bool,
 ) -> Result<RecoveredTerminalAuthority, FormatError> {
+    validate_recovered_terminal_authority_with_key(image, tuple, &mut |_| Ok(master_key.clone()), require_cmra_boundary_magic)
+}
+
+fn validate_recovered_terminal_authority_with_key(
+    image: CriticalMetadataImage,
+    tuple: CmraDecoderTuple,
+    resolve_key: &mut impl FnMut(&KdfParams) -> Result<MasterKey, FormatError>,
+    require_cmra_boundary_magic: bool,
+) -> Result<RecoveredTerminalAuthority, FormatError> {
     let volume_header_region = image.region(1).ok_or(FormatError::InvalidArchive("missing VolumeHeader region"))?;
     let volume_header = VolumeHeader::parse(&volume_header_region.bytes)?;
     validate_image_crypto_header_length(&image, &volume_header)?;
     let crypto_region = image.region(2).ok_or(FormatError::InvalidArchive("missing CryptoHeader region"))?;
     let crypto_header_bytes = crypto_region.bytes.clone();
     let parsed_crypto = CryptoHeader::parse(&crypto_header_bytes, image.crypto_header_length)?;
+    let subkeys = open_seekable_crypto_header(&volume_header, &parsed_crypto, resolve_key)?;
     let kdf_params = parsed_crypto.kdf_params.clone();
-    let subkeys = subkeys_for_open(Some(master_key), parsed_crypto.fixed.aead_algo, &volume_header.archive_uuid, &volume_header.session_id)?;
-    verify_integrity_tag(
-        HmacDomain::CryptoHeader,
-        parsed_crypto.fixed.aead_algo,
-        volume_header.volume_format_rev,
-        Some(&subkeys.mac_key),
-        &volume_header.archive_uuid,
-        &volume_header.session_id,
-        parsed_crypto.hmac_covered_bytes,
-        &parsed_crypto.header_hmac,
-    )?;
-    parsed_crypto.validate_extension_semantics()?;
-    validate_seekable_supported_volume(&volume_header, &parsed_crypto.fixed, &parsed_crypto.extensions)?;
-    validate_crypto_class_parity_exactness(&parsed_crypto.fixed)?;
     let crypto_header = parsed_crypto.fixed.clone();
     if crypto_header.bit_rot_buffer_pct == 0 {
         return Err(FormatError::InvalidArchive("CMRA startup recovery requires a nonzero bit-rot budget"));
@@ -1669,11 +1641,7 @@ where
     let crypto_region = image.region(2).ok_or(FormatError::InvalidArchive("missing CryptoHeader region"))?;
     let crypto_header_bytes = crypto_region.bytes.clone();
     let parsed_crypto = CryptoHeader::parse(&crypto_header_bytes, image.crypto_header_length)?;
-    if !matches!(parsed_crypto.kdf_params, KdfParams::RecipientWrap { .. }) || !parsed_crypto.fixed.aead_algo.is_encrypted() {
-        return Err(FormatError::KeyMaterialMismatch);
-    }
-    validate_seekable_supported_volume(&volume_header, &parsed_crypto.fixed, &[])?;
-    validate_crypto_class_parity_exactness(&parsed_crypto.fixed)?;
+    validate_recipient_wrap_crypto_header(&volume_header, &parsed_crypto)?;
     if parsed_crypto.fixed.bit_rot_buffer_pct == 0 {
         return Err(FormatError::InvalidArchive("CMRA startup recovery requires a nonzero bit-rot budget"));
     }
@@ -1682,8 +1650,7 @@ where
     let key_wrap_region = image.region(6).ok_or(FormatError::InvalidArchive("missing CriticalMetadataImage key-wrap region"))?;
     let startup_key_wrap_table = parse_startup_key_wrap_table_bytes(&volume_header, &parsed_crypto.kdf_params, key_wrap_region.bytes.clone())?;
     let subkeys = recipient_wrap_subkeys_from_table(&volume_header, &parsed_crypto, &startup_key_wrap_table.table, resolver)?;
-    parsed_crypto.validate_extension_semantics()?;
-    reject_unsupported_raw_stream_profile(&parsed_crypto.extensions)?;
+    validate_seekable_crypto_extensions(&parsed_crypto)?;
     let crypto_header = parsed_crypto.fixed.clone();
 
     let terminal = validate_recovered_terminal_inner(
@@ -1762,16 +1729,7 @@ pub(crate) fn validate_recovered_terminal_inner(
     if recovered_pre_hmac_len != parsed_pre_hmac_len || crypto_region.bytes[..recovered_pre_hmac_len] != context.crypto_header_bytes[..parsed_pre_hmac_len] {
         return Err(FormatError::InvalidArchive("CMRA CryptoHeader differs from parsed CryptoHeader"));
     }
-    verify_integrity_tag(
-        HmacDomain::CryptoHeader,
-        recovered_crypto.fixed.aead_algo,
-        volume_header.volume_format_rev,
-        Some(&subkeys.mac_key),
-        &volume_header.archive_uuid,
-        &volume_header.session_id,
-        recovered_crypto.hmac_covered_bytes,
-        &recovered_crypto.header_hmac,
-    )?;
+    verify_crypto_header_integrity(volume_header, &recovered_crypto, subkeys)?;
     validate_cmra_writer_parity_lower_bound(tuple, recovered_crypto.fixed.bit_rot_buffer_pct)?;
     recovered_crypto.validate_extension_semantics()?;
     validate_image_key_wrap_table(&image, volume_header, &recovered_crypto.kdf_params)?;

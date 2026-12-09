@@ -259,20 +259,16 @@ pub(crate) fn run_verify(quiet: bool, args: VerifyArgs) -> Result<()> {
         }
     };
     let archive_paths = selection.paths.clone();
-    let opened_selection_result = if let Some(recipient_key) = recipient_key.as_deref() {
-        open_selection_with_recipient_key(&selection, recipient_key, bootstrap.as_deref(), reader_options)
-    } else {
-        let master_key = match load_open_key_from_paths(keyfile.as_deref(), password_stdin, password, insecure_zero_key, &selection.paths) {
-            Ok(master_key) => master_key,
-            Err(err) => {
-                if json {
-                    emit_verify_json_error(&archive_paths, None, None, &err)?;
-                }
-                return Err(err);
+    let credentials = match load_archive_open_credentials(keyfile.as_deref(), recipient_key.as_deref(), password_stdin, password, insecure_zero_key) {
+        Ok(credentials) => credentials,
+        Err(err) => {
+            if json {
+                emit_verify_json_error(&archive_paths, None, None, &err)?;
             }
-        };
-        open_selection_maybe_bootstrap_resolved(&selection, &master_key, bootstrap.as_deref(), reader_options)
+            return Err(err);
+        }
     };
+    let opened_selection_result = open_archive_selection(&selection, credentials, bootstrap.as_deref(), reader_options);
     let opened_selection = match opened_selection_result.with_context(|| format!("failed to open archive {first}")) {
         Ok(opened) => opened,
         Err(err) => {
@@ -282,7 +278,7 @@ pub(crate) fn run_verify(quiet: bool, args: VerifyArgs) -> Result<()> {
             return Err(err);
         }
     };
-    let archive_paths = opened_selection.paths;
+    let archive_paths = opened_selection.volumes.iter().map(|volume| volume.source.path.clone()).collect::<Vec<_>>();
     let opened = opened_selection.opened;
     let result = if fast {
         opened.verify_content_fast().with_context(|| format!("failed to fast-verify archive {first}"))
@@ -328,7 +324,7 @@ pub(crate) fn run_verify(quiet: bool, args: VerifyArgs) -> Result<()> {
                 emit_entry_metadata_diagnostics(quiet, &entries)?;
             }
             let repaired_outputs = if write_repaired {
-                match write_repaired_archive_copies(&archive_paths, &opened) {
+                match write_repaired_archive_copies(&opened_selection.volumes, &opened) {
                     Ok(outputs) => outputs,
                     Err(err) => {
                         if json {

@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -11,12 +12,11 @@ use ed25519_dalek::SigningKey;
 use openssl::pkey::PKey;
 use openssl::x509::X509;
 use rand::RngCore;
-use tzap_core::format::{FormatError, CRYPTO_HEADER_FIXED_LEN, FORMAT_VERSION, VOLUME_FORMAT_REV_45, VOLUME_HEADER_LEN};
+use tzap_core::format::{FormatError, FORMAT_VERSION, VOLUME_FORMAT_REV_45};
 use tzap_core::reader::RecipientWrapRecordContext;
-use tzap_core::wire::{CryptoHeader, CryptoHeaderFixed, VolumeHeader};
 use tzap_core::{
-    open_seekable_archive, open_seekable_archive_volumes_with_recipient_wrap_resolver_options, open_seekable_archive_with_bootstrap_sidecar_options,
-    volume_file, AeadAlgo, ArchiveRepairPatch, KdfAlgo, KdfParams, MasterKey, NonSeekableReaderOptions, OpenedArchive, ReaderOptions, WriterOptions,
+    volume_file, ArchiveRepairPatch, KdfParams, MasterKey, NonSeekableReaderOptions, OpenedArchive, ReaderOptions, SeekableArchiveKey, SeekableVolumeInputs,
+    VolumeOpenReport, WriterOptions,
 };
 use tzap_plugin_keywrap::{
     dispatch_key_wrap_record, wrap_master_key_for_recipient, ArchiveIdentity as KeyWrapArchiveIdentity, KeyWrapOutcome, KeyWrapSuite, PrivateKeyLookup,
@@ -66,8 +66,30 @@ pub(crate) struct ArchiveInputSelection {
 }
 
 pub(crate) struct OpenedArchiveSelection {
-    pub(crate) paths: Vec<String>,
+    pub(crate) volumes: Vec<OpenedArchiveVolume>,
     pub(crate) opened: OpenedArchive,
+}
+
+pub(crate) struct OpenedArchiveVolume {
+    pub(crate) source: ArchiveVolumeFile,
+    volume_index: u32,
+}
+
+#[derive(Clone)]
+pub(crate) struct ArchiveVolumeFile {
+    pub(crate) path: String,
+    file: Arc<File>,
+}
+
+impl OpenedArchiveSelection {
+    fn from_inputs(files: &[ArchiveVolumeFile], opened: OpenedArchive, report: VolumeOpenReport) -> Self {
+        let volumes = report
+            .accepted
+            .into_iter()
+            .map(|volume| OpenedArchiveVolume { source: files[volume.input_index].clone(), volume_index: volume.volume_index })
+            .collect();
+        Self { volumes, opened }
+    }
 }
 
 pub(crate) struct CliRecipientPrivateKeyLookup {
@@ -133,30 +155,32 @@ pub(crate) fn resolve_archive_input_paths(primary: &str, additional: &[String], 
     let Some(pattern) = volume_file::parse_volume_file_name(file_name) else {
         return Ok(ArchiveInputSelection { paths, autodiscovered: false });
     };
-    let discovered = discover_volume_siblings(Path::new(primary), &pattern.base)?;
-    if discovered.is_empty() {
-        return Ok(ArchiveInputSelection { paths, autodiscovered: false });
+    let mut discovered = discover_volume_siblings(Path::new(primary), &pattern.base)?;
+    let primary_index = discovered
+        .iter()
+        .enumerate()
+        .filter_map(|(index, path)| Some((index, Path::new(path).file_name()?.to_str()?)))
+        .filter(|(_, name)| name.eq_ignore_ascii_case(file_name))
+        .max_by_key(|(_, name)| *name == file_name)
+        .map(|(index, _)| index);
+    if let Some(index) = primary_index {
+        discovered.remove(index);
     }
-    Ok(ArchiveInputSelection { paths: discovered, autodiscovered: true })
+    paths.extend(discovered);
+    Ok(ArchiveInputSelection { autodiscovered: paths.len() > 1, paths })
 }
 
 pub(crate) fn open_volume_inputs_from_paths(paths: &[String]) -> Result<Vec<File>> {
     paths.iter().map(|path| File::open(path).with_context(|| format!("failed to read archive {path}"))).collect()
 }
 
-pub(crate) fn write_repaired_archive_copies(paths: &[String], opened: &OpenedArchive) -> Result<Vec<RepairedArchiveOutput>> {
+pub(crate) fn write_repaired_archive_copies(volumes: &[OpenedArchiveVolume], opened: &OpenedArchive) -> Result<Vec<RepairedArchiveOutput>> {
     let patches = opened.repair_patches().context("failed to prepare repaired archive output")?;
     if patches.is_empty() {
         return Ok(Vec::new());
     }
 
-    let mut path_by_volume = BTreeMap::<u32, String>::new();
-    for path in paths {
-        let volume_index = read_volume_index_from_path(path)?;
-        if path_by_volume.insert(volume_index, path.clone()).is_some() {
-            bail!("duplicate archive input for volume index {volume_index}");
-        }
-    }
+    let source_by_volume = volumes.iter().map(|volume| (volume.volume_index, &volume.source)).collect::<BTreeMap<_, _>>();
 
     let mut patches_by_volume = BTreeMap::<u32, Vec<&ArchiveRepairPatch>>::new();
     for patch in &patches {
@@ -165,24 +189,25 @@ pub(crate) fn write_repaired_archive_copies(paths: &[String], opened: &OpenedArc
 
     let mut jobs = Vec::new();
     for (volume_index, volume_patches) in patches_by_volume {
-        let input_path = path_by_volume.get(&volume_index).ok_or_else(|| anyhow!("repair output references unavailable volume index {volume_index}"))?;
-        let output_path = repaired_archive_output_path(input_path)?;
+        let source = *source_by_volume.get(&volume_index).ok_or_else(|| anyhow!("repair output references unavailable volume index {volume_index}"))?;
+        let output_path = repaired_archive_output_path(&source.path)?;
         if output_path.exists() {
             return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("repaired output already exists: {}", output_path.display())).into());
         }
-        jobs.push((volume_index, input_path.clone(), output_path, volume_patches));
+        jobs.push((volume_index, source, output_path, volume_patches));
     }
 
     let mut outputs: Vec<RepairedArchiveOutput> = Vec::new();
-    for (volume_index, input_path, output_path, volume_patches) in jobs {
+    for (volume_index, source, output_path, volume_patches) in jobs {
         let parent = output_path.parent().filter(|path| !path.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
         let mut temp = tempfile::Builder::new()
             .prefix(".tzap-repaired-")
             .suffix(".partial")
             .tempfile_in(parent)
             .with_context(|| format!("failed to create temporary repaired output in {}", parent.display()))?;
-        let mut input = File::open(&input_path).with_context(|| format!("failed to open archive volume {input_path}"))?;
-        io::copy(&mut input, temp.as_file_mut()).with_context(|| format!("failed to copy archive volume {} to {}", input_path, output_path.display()))?;
+        let mut input = source.file.as_ref();
+        input.rewind().with_context(|| format!("failed to rewind archive volume {}", source.path))?;
+        io::copy(&mut input, temp.as_file_mut()).with_context(|| format!("failed to copy archive volume {} to {}", source.path, output_path.display()))?;
 
         for patch in &volume_patches {
             temp.as_file_mut()
@@ -205,13 +230,6 @@ pub(crate) fn write_repaired_archive_copies(paths: &[String], opened: &OpenedArc
     }
 
     Ok(outputs)
-}
-
-pub(crate) fn read_volume_index_from_path(path: &str) -> Result<u32> {
-    let mut file = File::open(path).with_context(|| format!("failed to read archive {path}"))?;
-    let mut header = [0u8; VOLUME_HEADER_LEN];
-    file.read_exact(&mut header).with_context(|| format!("failed to read archive header {path}"))?;
-    Ok(VolumeHeader::parse(&header).with_context(|| format!("failed to parse archive header {path}"))?.volume_index)
 }
 
 pub(crate) fn repaired_archive_output_path(input: &str) -> Result<PathBuf> {
@@ -325,77 +343,69 @@ pub(crate) fn read_optional_bootstrap_sidecar(path: Option<&str>) -> Result<Opti
     path.map(|path| fs::read(path).with_context(|| format!("failed to read bootstrap sidecar {path}"))).transpose()
 }
 
-pub(crate) fn open_inputs_maybe_bootstrap(
-    volume_files: Vec<File>,
-    master_key: &MasterKey,
-    bootstrap: Option<&str>,
-    options: ReaderOptions,
-) -> Result<OpenedArchive> {
-    if volume_files.len() > 1 {
-        reject_multi_volume_bootstrap(volume_files.len(), bootstrap)?;
-        return OpenedArchive::open_seekable_volumes_with_options(volume_files, master_key, options).map_err(Into::into);
-    }
-    let volume_file = volume_files.into_iter().next().ok_or_else(|| anyhow!("at least one archive volume is required"))?;
-    if let Some(path) = bootstrap {
-        let sidecar = fs::read(path).with_context(|| format!("failed to read bootstrap sidecar {path}"))?;
-        open_seekable_archive_with_bootstrap_sidecar_options(volume_file, &sidecar, master_key, options).map_err(Into::into)
-    } else {
-        OpenedArchive::open_seekable_volumes_with_options(vec![volume_file], master_key, options).map_err(Into::into)
-    }
-}
-
-pub(crate) fn open_selection_maybe_bootstrap(
+pub(crate) fn open_archive_volume_files(
     selection: &ArchiveInputSelection,
-    master_key: &MasterKey,
-    bootstrap: Option<&str>,
-    options: ReaderOptions,
-) -> Result<OpenedArchive> {
-    Ok(open_selection_maybe_bootstrap_resolved(selection, master_key, bootstrap, options)?.opened)
-}
-
-pub(crate) fn open_selection_maybe_bootstrap_resolved(
-    selection: &ArchiveInputSelection,
-    master_key: &MasterKey,
-    bootstrap: Option<&str>,
-    options: ReaderOptions,
-) -> Result<OpenedArchiveSelection> {
-    let volume_files = open_volume_inputs_from_paths(&selection.paths)?;
-    match open_inputs_maybe_bootstrap(volume_files, master_key, bootstrap, options) {
-        Ok(opened) => Ok(OpenedArchiveSelection { paths: selection.paths.clone(), opened }),
-        Err(err) if selection.autodiscovered && bootstrap.is_none() && selection.paths.len() > 1 => {
-            let usable_paths =
-                filter_usable_autodiscovered_volume_paths(&selection.paths, master_key).with_context(|| "failed to filter autodiscovered archive volumes")?;
-            if usable_paths == selection.paths {
-                return Err(err);
+    skip_unusable_explicit_inputs: bool,
+    mut report_rejected: impl FnMut(&str, &io::Error),
+) -> Result<Vec<ArchiveVolumeFile>> {
+    let mut files = Vec::with_capacity(selection.paths.len());
+    let mut first_error = None;
+    for (index, path) in selection.paths.iter().enumerate() {
+        let can_skip = if selection.autodiscovered { index != 0 } else { skip_unusable_explicit_inputs };
+        match File::open(path) {
+            Ok(file) => files.push(ArchiveVolumeFile { path: path.clone(), file: Arc::new(file) }),
+            Err(error) if can_skip => {
+                report_rejected(path, &error);
+                first_error.get_or_insert_with(|| anyhow!(error).context(format!("failed to read archive {path}")));
             }
-            let volume_files = open_volume_inputs_from_paths(&usable_paths)?;
-            let opened = open_inputs_maybe_bootstrap(volume_files, master_key, bootstrap, options)?;
-            Ok(OpenedArchiveSelection { paths: usable_paths, opened })
+            Err(error) => return Err(error).with_context(|| format!("failed to read archive {path}")),
         }
-        Err(err) => Err(err),
+    }
+    if files.is_empty() {
+        return Err(first_error.unwrap_or_else(|| anyhow!("at least one archive volume is required")));
+    }
+    Ok(files)
+}
+
+pub(crate) fn seekable_volume_inputs(files: &[ArchiveVolumeFile], autodiscovered: bool) -> SeekableVolumeInputs<Arc<File>> {
+    let readers = files.iter().map(|source| Arc::clone(&source.file)).collect::<Vec<_>>();
+    if autodiscovered {
+        SeekableVolumeInputs::from_discovery(readers)
+    } else {
+        readers.into()
     }
 }
 
-pub(crate) fn open_selection_with_recipient_key(
+pub(crate) fn open_archive_selection(
     selection: &ArchiveInputSelection,
-    recipient_key: &str,
+    credentials: ArchiveOpenCredentials<'_>,
     bootstrap: Option<&str>,
     options: ReaderOptions,
 ) -> Result<OpenedArchiveSelection> {
-    if bootstrap.is_some() {
+    if matches!(credentials, ArchiveOpenCredentials::Recipient(_)) && bootstrap.is_some() {
         return Err(anyhow!(FormatError::ReaderUnsupported("--recipient-key is not currently supported with --bootstrap",)));
     }
-    let volume_files = open_volume_inputs_from_paths(&selection.paths)?;
-    let lookup = load_recipient_private_key_lookup(recipient_key)?;
-    let mut stats = RecipientWrapOpenStats::default();
-    let opened = open_seekable_archive_volumes_with_recipient_wrap_resolver_options(
-        volume_files,
-        |context| recipient_wrap_candidates_for_record(context, &lookup, &mut stats),
-        options,
-    )
-    .map_err(|err| recipient_wrap_open_error(err, &stats))
-    .with_context(|| "failed to open RecipientWrap archive")?;
-    Ok(OpenedArchiveSelection { paths: selection.paths.clone(), opened })
+    let files = open_archive_volume_files(selection, false, |_, _| {})?;
+    let readers = seekable_volume_inputs(&files, selection.autodiscovered);
+    let (opened, report) = match credentials {
+        ArchiveOpenCredentials::Key(key) => {
+            reject_multi_volume_bootstrap(files.len(), bootstrap)?;
+            let sidecar = read_optional_bootstrap_sidecar(bootstrap)?;
+            OpenedArchive::open_seekable_inputs(readers, key.as_core_key(), sidecar.as_deref(), options)?
+        }
+        ArchiveOpenCredentials::Recipient(recipient_key) => {
+            let lookup = load_recipient_private_key_lookup(recipient_key)?;
+            let mut stats = RecipientWrapOpenStats::default();
+            OpenedArchive::open_seekable_inputs_with_recipient_wrap_resolver(
+                readers,
+                |context| recipient_wrap_candidates_for_record(context, &lookup, &mut stats),
+                options,
+            )
+            .map_err(|err| recipient_wrap_open_error(err, &stats))
+            .context("failed to open RecipientWrap archive")?
+        }
+    };
+    Ok(OpenedArchiveSelection::from_inputs(&files, opened, report))
 }
 
 pub(crate) fn recipient_wrap_candidates_for_record(
@@ -463,44 +473,6 @@ pub(crate) fn recipient_wrap_open_error(err: FormatError, stats: &RecipientWrapO
         return anyhow!(err).context("no matching recipient private key for archive");
     }
     anyhow!(err).context("recipient private key did not match any recipient record or failed recipient unwrap")
-}
-
-pub(crate) fn filter_usable_autodiscovered_volume_paths(paths: &[String], master_key: &MasterKey) -> Result<Vec<String>> {
-    let mut usable = Vec::new();
-    let mut first_error = None;
-    for path in paths {
-        let file = match File::open(path) {
-            Ok(file) => file,
-            Err(err) => {
-                if first_error.is_none() {
-                    first_error = Some(anyhow!(err).context(format!("failed to read archive {path}")));
-                }
-                continue;
-            }
-        };
-        match open_seekable_archive(file, master_key) {
-            Ok(_) => usable.push(path.clone()),
-            Err(err) if is_single_volume_candidate_usable_error(&err) => usable.push(path.clone()),
-            Err(err) => {
-                if first_error.is_none() {
-                    first_error = Some(anyhow!(err).context(format!("failed to open archive {path}")));
-                }
-            }
-        }
-    }
-    if usable.is_empty() {
-        return Err(first_error.unwrap_or_else(|| anyhow!("no autodiscovered archive volumes found")));
-    }
-    Ok(usable)
-}
-
-pub(crate) fn is_single_volume_candidate_usable_error(err: &FormatError) -> bool {
-    matches!(err, FormatError::FecTooFewAvailableShards)
-        || matches!(
-            err,
-            FormatError::InvalidArchive(message)
-                if *message == "missing volume count exceeds volume_loss_tolerance"
-        )
 }
 
 pub(crate) fn validate_verify_key_holding_key_source(
@@ -728,49 +700,58 @@ pub(crate) fn load_create_key(
     Ok(CreateKey { master_key: load_raw_master_key(keyfile)?, kdf_params: KdfParams::Raw })
 }
 
-pub(crate) fn load_open_key_from_paths(
+pub(crate) enum ArchiveOpenKey {
+    MasterKey(MasterKey),
+    Passphrase(Zeroizing<String>),
+    Unencrypted,
+}
+
+impl ArchiveOpenKey {
+    pub(crate) fn as_core_key(&self) -> SeekableArchiveKey<'_> {
+        match self {
+            Self::MasterKey(key) => SeekableArchiveKey::MasterKey(key),
+            Self::Passphrase(passphrase) => SeekableArchiveKey::Passphrase(passphrase),
+            Self::Unencrypted => SeekableArchiveKey::Unencrypted,
+        }
+    }
+}
+
+pub(crate) enum ArchiveOpenCredentials<'a> {
+    Key(ArchiveOpenKey),
+    Recipient(&'a str),
+}
+
+pub(crate) fn load_archive_open_credentials<'a>(
     keyfile: Option<&str>,
+    recipient_key: Option<&'a str>,
     password_stdin: bool,
     password: bool,
     insecure_zero_key: bool,
-    volume_paths: &[String],
-) -> Result<MasterKey> {
+) -> Result<ArchiveOpenCredentials<'a>> {
+    if let Some(path) = recipient_key {
+        return Ok(ArchiveOpenCredentials::Recipient(path));
+    }
+    load_archive_open_key(keyfile, password_stdin, password, insecure_zero_key).map(ArchiveOpenCredentials::Key)
+}
+
+fn load_archive_open_key(keyfile: Option<&str>, password_stdin: bool, password: bool, insecure_zero_key: bool) -> Result<ArchiveOpenKey> {
     if password_stdin {
-        let passphrase = read_passphrase_stdin()?;
-        let kdf_params = read_kdf_params_from_any_volume_path(volume_paths)?;
-        return derive_key_from_passphrase(&kdf_params, &passphrase);
+        return read_passphrase_stdin().map(ArchiveOpenKey::Passphrase);
     }
     if password {
-        let passphrase = read_passphrase_interactive_open()?;
-        let kdf_params = read_kdf_params_from_any_volume_path(volume_paths)?;
-        return derive_key_from_passphrase(&kdf_params, &passphrase);
+        return read_passphrase_interactive_open().map(ArchiveOpenKey::Passphrase);
     }
     if insecure_zero_key {
         return Err(removed_insecure_zero_key_error().into());
     }
     if keyfile.is_some() {
-        return load_raw_master_key(keyfile);
+        return load_raw_master_key(keyfile).map(ArchiveOpenKey::MasterKey);
     }
-    let protection = read_archive_protection_from_any_volume_path(volume_paths)?;
-    if protection.aead_algo == AeadAlgo::None && protection.kdf_algo == KdfAlgo::None {
-        return insecure_zero_master_key();
-    }
-    Err(anyhow!(FormatError::KeyMaterialMismatch).context("encrypted archives require --keyfile, --password, or --password-stdin"))
+    Ok(ArchiveOpenKey::Unencrypted)
 }
 
 pub(crate) fn insecure_zero_master_key() -> Result<MasterKey> {
     MasterKey::from_raw_key(&INSECURE_ZERO_KEY).map_err(Into::into)
-}
-
-pub(crate) fn derive_key_from_passphrase(kdf_params: &KdfParams, passphrase: &str) -> Result<MasterKey> {
-    match kdf_params {
-        KdfParams::Argon2id { .. } => MasterKey::derive_from_passphrase(kdf_params, passphrase).map_err(Into::into),
-        KdfParams::Raw => Err(anyhow!(FormatError::KeyMaterialMismatch).context("raw-key archives require --keyfile, not passphrase input")),
-        KdfParams::RecipientWrap { .. } => {
-            Err(anyhow!(FormatError::KeyMaterialMismatch).context("recipient-wrap archives require recipient key unwrap, not passphrase input"))
-        }
-        KdfParams::None => Err(anyhow!(FormatError::KeyMaterialMismatch).context("unencrypted archives do not use passphrase input")),
-    }
 }
 
 pub(crate) fn validate_argon2_params(t_cost: u32, m_cost_kib: u32, parallelism: u32) -> Result<()> {
@@ -867,84 +848,6 @@ pub(crate) fn read_passphrase_stdin_fallback() -> Result<Zeroizing<String>> {
         }
     }
     Ok(passphrase)
-}
-
-#[cfg(test)]
-pub(crate) fn read_kdf_params_from_volume(bytes: &[u8]) -> Result<KdfParams> {
-    let header_bytes = bytes.get(..VOLUME_HEADER_LEN).ok_or_else(|| anyhow!(FormatError::InvalidArchive("volume is too short for VolumeHeader")))?;
-    let volume_header = VolumeHeader::parse(header_bytes)?;
-    let offset = volume_header.crypto_header_offset as usize;
-    let length = volume_header.crypto_header_length as usize;
-    let end = offset.checked_add(length).ok_or_else(|| anyhow!(FormatError::InvalidArchive("CryptoHeader range overflow")))?;
-    let crypto_header_bytes = bytes.get(offset..end).ok_or_else(|| anyhow!(FormatError::InvalidArchive("volume is too short for CryptoHeader")))?;
-    Ok(read_archive_protection_from_headers(header_bytes, crypto_header_bytes)?.kdf_params)
-}
-
-pub(crate) fn read_kdf_params_from_volume_path(path: &str) -> Result<KdfParams> {
-    Ok(read_archive_protection_from_volume_path(path)?.kdf_params)
-}
-
-#[derive(Debug)]
-pub(crate) struct ArchiveProtection {
-    pub(crate) aead_algo: AeadAlgo,
-    pub(crate) kdf_algo: KdfAlgo,
-    pub(crate) kdf_params: KdfParams,
-}
-
-pub(crate) fn read_archive_protection_from_volume_path(path: &str) -> Result<ArchiveProtection> {
-    let mut file = File::open(path).with_context(|| format!("failed to open archive {path}"))?;
-    let mut header_bytes = vec![0u8; VOLUME_HEADER_LEN];
-    file.read_exact(&mut header_bytes).with_context(|| format!("failed to read VolumeHeader from {path}"))?;
-    let volume_header = VolumeHeader::parse(&header_bytes)?;
-    let offset = volume_header.crypto_header_offset as u64;
-    let length = volume_header.crypto_header_length as usize;
-    file.seek(SeekFrom::Start(offset)).with_context(|| format!("failed to seek to CryptoHeader in {path}"))?;
-    let mut crypto_header_bytes = vec![0u8; length];
-    file.read_exact(&mut crypto_header_bytes).with_context(|| format!("failed to read CryptoHeader from {path}"))?;
-    read_archive_protection_from_headers(&header_bytes, &crypto_header_bytes)
-}
-
-pub(crate) fn read_kdf_params_from_any_volume_path(paths: &[String]) -> Result<KdfParams> {
-    let mut first_error = None;
-    for path in paths {
-        match read_kdf_params_from_volume_path(path) {
-            Ok(params) => return Ok(params),
-            Err(err) => {
-                if first_error.is_none() {
-                    first_error = Some(err);
-                }
-            }
-        }
-    }
-    Err(first_error.unwrap_or_else(|| anyhow!("at least one archive volume is required"))).context("failed to read KDF parameters from any archive volume")
-}
-
-pub(crate) fn read_archive_protection_from_any_volume_path(paths: &[String]) -> Result<ArchiveProtection> {
-    let mut first_error = None;
-    for path in paths {
-        match read_archive_protection_from_volume_path(path) {
-            Ok(protection) => return Ok(protection),
-            Err(err) => {
-                if first_error.is_none() {
-                    first_error = Some(err);
-                }
-            }
-        }
-    }
-    Err(first_error.unwrap_or_else(|| anyhow!("at least one archive volume is required"))).context("failed to read protection mode from any archive volume")
-}
-
-pub(crate) fn read_archive_protection_from_headers(header_bytes: &[u8], crypto_header_bytes: &[u8]) -> Result<ArchiveProtection> {
-    let volume_header = VolumeHeader::parse(header_bytes)?;
-    let fixed_bytes = crypto_header_bytes.get(..CRYPTO_HEADER_FIXED_LEN).ok_or_else(|| {
-        anyhow!(FormatError::InvalidLength { structure: "CryptoHeaderFixed", expected: CRYPTO_HEADER_FIXED_LEN, actual: crypto_header_bytes.len() })
-    })?;
-    let fixed = CryptoHeaderFixed::parse(fixed_bytes, volume_header.crypto_header_length)?;
-    if fixed.stripe_width != volume_header.stripe_width {
-        return Err(anyhow!(FormatError::InvalidArchive("VolumeHeader and CryptoHeader stripe_width differ")));
-    }
-    let crypto_header = CryptoHeader::parse(crypto_header_bytes, volume_header.crypto_header_length)?;
-    Ok(ArchiveProtection { aead_algo: fixed.aead_algo, kdf_algo: fixed.kdf_algo, kdf_params: crypto_header.kdf_params })
 }
 
 pub(crate) fn decode_hex_byte(bytes: &[u8]) -> Result<u8> {

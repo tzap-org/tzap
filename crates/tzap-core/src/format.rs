@@ -58,6 +58,15 @@ pub enum ExtractError {
     Output(#[source] std::io::Error),
 }
 
+impl ExtractError {
+    pub(crate) fn into_format_error(self) -> FormatError {
+        match self {
+            Self::Format(error) => error,
+            Self::Output(_) => FormatError::FilesystemExtractionFailed("failed to write regular file"),
+        }
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum ArchiveWriteError {
     #[error(transparent)]
@@ -130,6 +139,7 @@ pub enum ArchiveEntryStage {
     SourceOpen,
     SourceRead,
     WriteEntry,
+    SelectEntry,
     DecodeEntry,
     RestoreMetadata,
     Destination,
@@ -143,6 +153,7 @@ impl std::fmt::Display for ArchiveEntryStage {
             Self::SourceOpen => "source-open",
             Self::SourceRead => "source-read",
             Self::WriteEntry => "write-entry",
+            Self::SelectEntry => "select-entry",
             Self::DecodeEntry => "decode-entry",
             Self::RestoreMetadata => "restore-metadata",
             Self::Destination => "destination",
@@ -173,6 +184,12 @@ pub struct ArchiveEntryOutcome {
     pub cause: String,
     /// Typed format failure when a core decode/restore error caused this outcome.
     pub format_error: Option<FormatError>,
+}
+
+impl ArchiveEntryOutcome {
+    pub(crate) fn from_error(archive_path: String, stage: ArchiveEntryStage, disposition: ArchiveEntryDisposition, error: FormatError) -> Self {
+        Self { archive_path, stage, disposition, cause: error.to_string(), format_error: Some(error) }
+    }
 }
 pub const READER_MAX_ARGON2ID_T_COST: u32 = 100;
 pub const READER_MAX_ARGON2ID_PARALLELISM: u32 = 64;
@@ -505,6 +522,9 @@ pub enum FormatError {
     #[error("key material does not match KDF mode")]
     KeyMaterialMismatch,
 
+    #[error("key source does not match the archive's {archive_kdf:?} KDF mode")]
+    ArchiveKeySourceMismatch { archive_kdf: KdfAlgo },
+
     #[error("raw master key must be exactly 32 bytes")]
     InvalidRawMasterKeyLength,
 
@@ -604,6 +624,9 @@ pub enum FormatError {
     #[error("hash-prefix collision run exceeds resource caps")]
     HashPrefixCollisionRunExceeded,
 
+    #[error("requested path is absent from the archive")]
+    ArchivePathNotFound,
+
     #[error("unsafe archive path")]
     UnsafeArchivePath,
 
@@ -621,6 +644,9 @@ pub enum FormatError {
 
     #[error("reader unsupported case: {0}")]
     ReaderUnsupported(&'static str),
+
+    #[error("cannot identify the primary volume for automatic discovery")]
+    UnidentifiedDiscoveryPrimary,
 
     #[error("invalid archive: {0}")]
     InvalidArchive(&'static str),

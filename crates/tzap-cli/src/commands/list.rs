@@ -80,13 +80,10 @@ pub(crate) fn run_list(quiet: bool, args: ListArgs) -> Result<()> {
         return Ok(());
     }
     let selection = resolve_archive_input_paths(&archive, &volumes, bootstrap.is_none())?;
-    let opened = if let Some(recipient_key) = recipient_key.as_deref() {
-        open_selection_with_recipient_key(&selection, recipient_key, bootstrap.as_deref(), reader_options).map(|opened_selection| opened_selection.opened)
-    } else {
-        let master_key = load_open_key_from_paths(keyfile.as_deref(), password_stdin, password, insecure_zero_key, &selection.paths)?;
-        open_selection_maybe_bootstrap(&selection, &master_key, bootstrap.as_deref(), reader_options)
-    }
-    .with_context(|| format!("failed to open archive {archive}"))?;
+    let credentials = load_archive_open_credentials(keyfile.as_deref(), recipient_key.as_deref(), password_stdin, password, insecure_zero_key)?;
+    let opened = open_archive_selection(&selection, credentials, bootstrap.as_deref(), reader_options)
+        .with_context(|| format!("failed to open archive {archive}"))?
+        .opened;
     if json {
         let files = opened.list_index_entries()?.iter().map(archive_index_entry_json).collect::<Vec<_>>();
         println!(

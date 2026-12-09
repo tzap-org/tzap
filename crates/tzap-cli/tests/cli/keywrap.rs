@@ -220,7 +220,7 @@ fn cli_create_list_verify_and_extract_with_recipient_wrap() {
 }
 
 #[test]
-fn cli_verify_accepts_multivolume_recipient_wrap() {
+fn cli_verifies_and_salvages_multivolume_recipient_wrap() {
     let temp = tempdir().unwrap();
     let recipient_key_path = temp.path().join("recipient.key");
     let output_base = temp.path().join("recipient-wrap.tzap");
@@ -241,7 +241,14 @@ fn cli_verify_accepts_multivolume_recipient_wrap() {
     let archive = write_archive_with_recipient_wrap_records(
         &[RegularFile::new("wrapped.txt", b"multi recipient wrapped\n")],
         &master,
-        WriterOptions { stripe_width: 2, volume_loss_tolerance: 0, archive_uuid: Some(archive_uuid), session_id: Some(session_id), ..WriterOptions::default() },
+        WriterOptions {
+            stripe_width: 2,
+            volume_loss_tolerance: 0,
+            bit_rot_buffer_pct: 5,
+            archive_uuid: Some(archive_uuid),
+            session_id: Some(session_id),
+            ..WriterOptions::default()
+        },
         vec![record],
     )
     .unwrap();
@@ -255,6 +262,20 @@ fn cli_verify_accepts_multivolume_recipient_wrap() {
         .assert()
         .success()
         .stdout(predicate::str::contains("OK"));
+
+    fs::write(&volume0, b"unusable volume").unwrap();
+    let output = temp.path().join("salvaged");
+    Command::cargo_bin("tzap")
+        .unwrap()
+        .args(["extract", "--salvage", "--restore", "content", "--recipient-key"])
+        .arg(&recipient_key_path)
+        .arg("-C")
+        .arg(&output)
+        .arg(&volume1)
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("missing volume indexes [0]"));
+    assert_eq!(fs::read(output.join("wrapped.txt")).unwrap(), b"multi recipient wrapped\n");
 }
 
 #[test]
@@ -812,4 +833,151 @@ fn cli_extracts_password_multivolume_archive_with_missing_recoverable_volume() {
         .stderr(predicate::str::contains("extracted 1 file(s)"));
 
     assert_eq!(fs::read(output.join("password-volume.bin")).unwrap(), expected);
+
+    let salvage = temp.path().join("salvaged");
+    Command::cargo_bin("tzap")
+        .unwrap()
+        .args(["extract", "--salvage", "--restore", "content", "--password-stdin", "-C"])
+        .arg(&salvage)
+        .arg(&v1)
+        .arg("--volume")
+        .arg(&v0)
+        .arg("--volume")
+        .arg(&v2)
+        .write_stdin(passphrase)
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("salvage skipped volume").and(predicate::str::contains("missing volume indexes [1]")));
+    assert_eq!(fs::read(salvage.join("password-volume.bin")).unwrap(), expected);
+}
+
+#[test]
+fn cli_authenticates_passphrase_against_intact_volume_when_first_salt_is_damaged() {
+    use tzap_core::format::{CRYPTO_HEADER_FIXED_LEN, VOLUME_HEADER_LEN};
+    use tzap_core::wire::VolumeHeader;
+
+    let temp = tempdir().unwrap();
+    let input = temp.path().join("sample.txt");
+    let output_base = temp.path().join("check.tzap");
+    let original = b"authenticated passphrase payload";
+    let passphrase = "split passphrase recovery\n";
+    fs::write(&input, original).unwrap();
+    Command::cargo_bin("tzap")
+        .unwrap()
+        .args([
+            "create",
+            "--password-stdin",
+            "--argon2-t-cost",
+            "1",
+            "--argon2-m-cost-kib",
+            "8",
+            "--argon2-parallelism",
+            "1",
+            "--volumes",
+            "3",
+            "--volume-loss-tolerance",
+            "1",
+            "-o",
+        ])
+        .arg(&output_base)
+        .arg(&input)
+        .write_stdin(passphrase)
+        .assert()
+        .success();
+    let first_volume = numbered_volume_path(&output_base, 0);
+    let mut first_bytes = fs::read(&first_volume).unwrap();
+    let header = VolumeHeader::parse(&first_bytes[..VOLUME_HEADER_LEN]).unwrap();
+    // A single salt bit changes the derived key while leaving the KDF
+    // parameters structurally valid.
+    let argon2_fixed_params_len = 16;
+    let salt = header.crypto_header_offset as usize + CRYPTO_HEADER_FIXED_LEN + argon2_fixed_params_len;
+    first_bytes[salt] ^= 1;
+    fs::write(&first_volume, first_bytes).unwrap();
+    fs::remove_file(numbered_volume_path(&output_base, 1)).unwrap();
+
+    for (name, flags) in [("strict", &[][..]), ("salvage", &["--salvage"][..])] {
+        let dest = temp.path().join(name);
+        Command::cargo_bin("tzap")
+            .unwrap()
+            .arg("extract")
+            .args(flags)
+            .args(["--restore", "content", "--password-stdin", "-C"])
+            .arg(&dest)
+            .arg(&first_volume)
+            .write_stdin(passphrase)
+            .assert()
+            .success();
+        assert_eq!(fs::read(dest.join("sample.txt")).unwrap(), original);
+    }
+    let wrong = temp.path().join("wrong-passphrase");
+    Command::cargo_bin("tzap")
+        .unwrap()
+        .args(["extract", "--salvage", "--password-stdin", "-C"])
+        .arg(&wrong)
+        .arg(&first_volume)
+        .write_stdin("incorrect\n")
+        .assert()
+        .code(10)
+        .stderr(predicate::str::contains("wrong-key"));
+    assert!(!wrong.exists());
+}
+
+#[test]
+fn cli_recovers_passphrase_from_the_terminal_copy_on_a_single_volume() {
+    use tzap_core::format::{CRYPTO_HEADER_FIXED_LEN, VOLUME_HEADER_LEN};
+    use tzap_core::wire::VolumeHeader;
+
+    let temp = tempdir().unwrap();
+    let input = temp.path().join("sample.txt");
+    let archive = temp.path().join("protected.tzap");
+    let original = b"recoverable startup metadata";
+    let passphrase = "passphrase for terminal recovery\n";
+    fs::write(&input, original).unwrap();
+    Command::cargo_bin("tzap")
+        .unwrap()
+        .args([
+            "create",
+            "--password-stdin",
+            "--argon2-t-cost",
+            "1",
+            "--argon2-m-cost-kib",
+            "8",
+            "--argon2-parallelism",
+            "1",
+            "--bit-rot-buffer-pct",
+            "5",
+            "-o",
+        ])
+        .arg(&archive)
+        .arg(&input)
+        .write_stdin(passphrase)
+        .assert()
+        .success();
+
+    let bytes = fs::read(&archive).unwrap();
+    let header = VolumeHeader::parse(&bytes[..VOLUME_HEADER_LEN]).unwrap();
+    let salt_offset = header.crypto_header_offset as usize + CRYPTO_HEADER_FIXED_LEN + 16;
+    for (name, offset) in [("bad-header", 0), ("bad-salt", salt_offset)] {
+        let mut damaged = bytes.clone();
+        damaged[offset] ^= 1;
+        fs::write(&archive, damaged).unwrap();
+        let dest = temp.path().join(name);
+        Command::cargo_bin("tzap")
+            .unwrap()
+            .args(["list", "--password-stdin"])
+            .arg(&archive)
+            .write_stdin(passphrase)
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("sample.txt"));
+        Command::cargo_bin("tzap")
+            .unwrap()
+            .args(["extract", "--salvage", "--restore", "content", "--password-stdin", "-C"])
+            .arg(&dest)
+            .arg(&archive)
+            .write_stdin(passphrase)
+            .assert()
+            .success();
+        assert_eq!(fs::read(dest.join("sample.txt")).unwrap(), original);
+    }
 }

@@ -228,6 +228,13 @@ pub(crate) enum Command {
         #[arg(long = "dry-run", help = "Show what would be extracted without writing files.")]
         dry_run: bool,
 
+        #[arg(
+            long = "salvage",
+            conflicts_with_all = ["stdout", "dry_run", "bootstrap"],
+            help = "Recover intact entries from an encrypted volume set, even beyond its volume-loss tolerance."
+        )]
+        salvage: bool,
+
         #[arg(long = "overwrite", help = "Allow overwriting existing output files.")]
         overwrite: bool,
 

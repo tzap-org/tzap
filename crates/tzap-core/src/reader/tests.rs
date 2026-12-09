@@ -3,7 +3,7 @@ use std::io::Read;
 
 use super::*;
 use crate::compression::compress_zstd_frame;
-use crate::crypto::{compute_hmac, encrypt_padded_aead_object, AeadObjectContext, KdfParams};
+use crate::crypto::{compute_hmac, encrypt_padded_aead_object, AeadObjectContext, HmacDomain, KdfParams};
 use crate::entry_metadata::RestorePolicy;
 use crate::fec::encode_parity_gf16;
 use crate::format::{
