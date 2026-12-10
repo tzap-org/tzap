@@ -228,7 +228,7 @@ fn cli_verify_write_repaired_writes_sibling_for_crc_erased_payload_block() {
     let keyfile = temp.path().join("key.hex");
     let input = temp.path().join("payload.bin");
     let archive = temp.path().join("sample.tzap");
-    let repaired = temp.path().join("sample.repaired.tzap");
+    let repaired = temp.path().join("sample.fixed.tzap");
 
     fs::write(&keyfile, KEY_HEX).unwrap();
     let payload = (0..12_000).map(|idx| ((idx * 37 + 11) % 251) as u8).collect::<Vec<_>>();
@@ -244,22 +244,62 @@ fn cli_verify_write_repaired_writes_sibling_for_crc_erased_payload_block() {
     corrupt_first_record_payload_crc_of_kind(&mut archive_bytes, BlockKind::PayloadData);
     fs::write(&archive, archive_bytes).unwrap();
 
-    Command::cargo_bin("tzap")
+    let json_output = Command::cargo_bin("tzap")
         .unwrap()
-        .args(["verify", "--keyfile", keyfile.to_str().unwrap(), "--write-repaired", archive.to_str().unwrap()])
+        .args(["verify", "--json", "--keyfile", keyfile.to_str().unwrap(), "--write-repaired", archive.to_str().unwrap()])
         .assert()
         .success()
-        .stdout(predicate::str::contains("(1 volume(s), 1 file(s))"))
-        .stdout(predicate::str::contains("wrote repaired volume copy"))
-        .stdout(predicate::str::contains("sample.repaired.tzap"));
+        .get_output()
+        .stdout
+        .clone();
+    let value: Value = serde_json::from_slice(&json_output).unwrap();
+    let repaired_outputs = value.get("repaired_outputs").unwrap().as_array().unwrap();
+    assert_eq!(repaired_outputs.len(), 1);
+    assert_eq!(repaired_outputs[0].get("path").and_then(Value::as_str), Some(repaired.to_str().unwrap()));
+    assert_eq!(repaired_outputs[0].get("repaired_block_count").and_then(Value::as_u64), Some(1));
+    assert_eq!(repaired_outputs[0].get("repaired_metadata_region_count").and_then(Value::as_u64), Some(0));
+    assert_eq!(repaired_outputs[0].get("reconstructed").and_then(Value::as_bool), Some(false));
 
     assert!(repaired.exists());
+    let fixed_bytes = fs::read(&repaired).unwrap();
     Command::cargo_bin("tzap")
         .unwrap()
         .args(["verify", "--keyfile", keyfile.to_str().unwrap(), repaired.to_str().unwrap()])
         .assert()
         .success()
         .stdout(predicate::str::contains("(1 volume(s), 1 file(s))"));
+    Command::cargo_bin("tzap")
+        .unwrap()
+        .args(["verify", "--keyfile", keyfile.to_str().unwrap(), "--write-repaired", archive.to_str().unwrap()])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("fixed output already exists"));
+    assert_eq!(fs::read(&repaired).unwrap(), fixed_bytes);
+}
+
+#[test]
+fn cli_verify_write_repaired_is_noop_for_clean_archive() {
+    let temp = tempdir().unwrap();
+    let keyfile = temp.path().join("key.hex");
+    let input = temp.path().join("clean.txt");
+    let archive = temp.path().join("clean.tzap");
+    let fixed = temp.path().join("clean.fixed.tzap");
+
+    fs::write(&keyfile, KEY_HEX).unwrap();
+    fs::write(&input, b"clean archive has nothing to fix\n").unwrap();
+    Command::cargo_bin("tzap")
+        .unwrap()
+        .args(["create", "--keyfile", keyfile.to_str().unwrap(), "-o", archive.to_str().unwrap(), input.to_str().unwrap()])
+        .assert()
+        .success();
+
+    Command::cargo_bin("tzap")
+        .unwrap()
+        .args(["verify", "--keyfile", keyfile.to_str().unwrap(), "--write-repaired", archive.to_str().unwrap()])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("no fixed output written"));
+    assert!(!fixed.exists());
 }
 
 #[test]
@@ -268,7 +308,7 @@ fn cli_verify_write_repaired_uses_the_recovered_volume_identity() {
     let keyfile = temp.path().join("key.hex");
     let input = temp.path().join("payload.bin");
     let archive = temp.path().join("sample.tzap");
-    let repaired = temp.path().join("sample.repaired.tzap");
+    let repaired = temp.path().join("sample.fixed.tzap");
 
     fs::write(&keyfile, KEY_HEX).unwrap();
     let payload = (0..12_000).map(|idx| ((idx * 41 + 7) % 251) as u8).collect::<Vec<_>>();
@@ -280,10 +320,9 @@ fn cli_verify_write_repaired_uses_the_recovered_volume_identity() {
         .assert()
         .success();
 
-    let mut expected = fs::read(&archive).unwrap();
+    let expected = fs::read(&archive).unwrap();
     let mut archive_bytes = expected.clone();
     corrupt_first_record_magic_of_kind(&mut archive_bytes, BlockKind::PayloadData);
-    expected[0] ^= 1;
     archive_bytes[0] ^= 1;
     fs::write(&archive, &archive_bytes).unwrap();
 
@@ -293,8 +332,8 @@ fn cli_verify_write_repaired_uses_the_recovered_volume_identity() {
         .assert()
         .success()
         .stdout(predicate::str::contains("(1 volume(s), 1 file(s))"))
-        .stdout(predicate::str::contains("wrote repaired volume copy"))
-        .stdout(predicate::str::contains("sample.repaired.tzap"));
+        .stdout(predicate::str::contains("wrote fixed volume copy"))
+        .stdout(predicate::str::contains("sample.fixed.tzap"));
 
     assert_eq!(fs::read(&repaired).unwrap(), expected);
     assert_eq!(fs::read(&archive).unwrap(), archive_bytes);
@@ -312,6 +351,7 @@ fn cli_verify_recovers_malformed_volume_header_from_cmra() {
     let keyfile = temp.path().join("key.hex");
     let input = temp.path().join("payload.bin");
     let archive = temp.path().join("sample.tzap");
+    let fixed = temp.path().join("sample.fixed.tzap");
 
     fs::write(&keyfile, KEY_HEX).unwrap();
     fs::write(&input, b"front header recovery").unwrap();
@@ -322,16 +362,69 @@ fn cli_verify_recovers_malformed_volume_header_from_cmra() {
         .assert()
         .success();
 
-    let mut archive_bytes = fs::read(&archive).unwrap();
+    let expected = fs::read(&archive).unwrap();
+    let mut archive_bytes = expected.clone();
+    let volume_header = VolumeHeader::parse(&archive_bytes[..VOLUME_HEADER_LEN]).unwrap();
+    let locator = CriticalRecoveryLocator::parse(&archive_bytes[archive_bytes.len() - 128..]).unwrap();
+    let trailer_offset = locator.volume_trailer_offset as usize;
+    let trailer = VolumeTrailer::parse(&archive_bytes[trailer_offset..trailer_offset + VOLUME_TRAILER_LEN]).unwrap();
+    archive_bytes[locator.cmra_offset as usize + 150] ^= 0x55;
+    archive_bytes[volume_header.crypto_header_offset as usize + 24] ^= 0x33;
     archive_bytes[0] ^= 0x55;
+    archive_bytes[trailer.manifest_footer_offset as usize + 50] ^= 0x22;
+    archive_bytes[locator.volume_trailer_offset as usize + 24] ^= 0x33;
     fs::write(&archive, archive_bytes).unwrap();
+
+    let json_output = Command::cargo_bin("tzap")
+        .unwrap()
+        .args(["verify", "--json", "--keyfile", keyfile.to_str().unwrap(), "--write-repaired", archive.to_str().unwrap()])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let value: Value = serde_json::from_slice(&json_output).unwrap();
+    let repaired_outputs = value.get("repaired_outputs").unwrap().as_array().unwrap();
+    assert_eq!(repaired_outputs.len(), 1);
+    assert_eq!(repaired_outputs[0].get("path").and_then(Value::as_str), Some(fixed.to_str().unwrap()));
+    assert_eq!(repaired_outputs[0].get("repaired_metadata_region_count").and_then(Value::as_u64), Some(5));
+
+    assert_eq!(fs::read(&fixed).unwrap(), expected);
+    assert_ne!(fs::read(&archive).unwrap(), expected);
+    Command::cargo_bin("tzap").unwrap().args(["verify", "--keyfile", keyfile.to_str().unwrap(), fixed.to_str().unwrap()]).assert().success();
+}
+
+#[test]
+fn cli_verify_write_repaired_restores_truncated_locator_pair_from_cmra() {
+    let temp = tempdir().unwrap();
+    let keyfile = temp.path().join("key.hex");
+    let input = temp.path().join("payload.txt");
+    let archive = temp.path().join("truncated-locators.tzap");
+    let fixed = temp.path().join("truncated-locators.fixed.tzap");
+
+    fs::write(&keyfile, KEY_HEX).unwrap();
+    fs::write(&input, b"CMRA should restore the missing locator pair\n").unwrap();
+    Command::cargo_bin("tzap")
+        .unwrap()
+        .args(["create", "--keyfile", keyfile.to_str().unwrap(), "-o", archive.to_str().unwrap(), input.to_str().unwrap()])
+        .assert()
+        .success();
+
+    let expected = fs::read(&archive).unwrap();
+    let locator = CriticalRecoveryLocator::parse(&expected[expected.len() - 128..]).unwrap();
+    let mut truncated = expected.clone();
+    truncated.truncate(locator.cmra_offset as usize + locator.cmra_length as usize);
+    fs::write(&archive, truncated).unwrap();
 
     Command::cargo_bin("tzap")
         .unwrap()
-        .args(["verify", "--keyfile", keyfile.to_str().unwrap(), archive.to_str().unwrap()])
+        .args(["verify", "--keyfile", keyfile.to_str().unwrap(), "--write-repaired", archive.to_str().unwrap()])
         .assert()
         .success()
-        .stdout(predicate::str::contains("(1 volume(s), 1 file(s))"));
+        .stdout(predicate::str::contains("truncated-locators.fixed.tzap"));
+
+    assert_eq!(fs::read(&fixed).unwrap(), expected);
+    Command::cargo_bin("tzap").unwrap().args(["verify", "--keyfile", keyfile.to_str().unwrap(), fixed.to_str().unwrap()]).assert().success();
 }
 
 #[test]
@@ -630,6 +723,73 @@ fn cli_verify_missing_recoverable_volume_is_recovered_with_tolerance() {
 }
 
 #[test]
+fn cli_verify_write_repaired_reconstructs_and_verifies_missing_volume() {
+    let temp = tempdir().unwrap();
+    let keyfile = temp.path().join("key.hex");
+    let input = temp.path().join("striped.bin");
+    let output_base = temp.path().join("striped.tzap");
+    let volume_0 = numbered_volume_path(&output_base, 0);
+    let volume_1 = numbered_volume_path(&output_base, 1);
+    let volume_2 = numbered_volume_path(&output_base, 2);
+    let fixed_1 = numbered_volume_path(&temp.path().join("striped.fixed.tzap"), 1);
+
+    fs::write(&keyfile, KEY_HEX).unwrap();
+    fs::write(&input, (0..48_000).map(|idx| ((idx * 37 + 11) % 251) as u8).collect::<Vec<_>>()).unwrap();
+    Command::cargo_bin("tzap")
+        .unwrap()
+        .args([
+            "create",
+            "--keyfile",
+            keyfile.to_str().unwrap(),
+            "--volumes",
+            "3",
+            "--volume-loss-tolerance",
+            "1",
+            "-o",
+            output_base.to_str().unwrap(),
+            input.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    let expected_missing_volume = fs::read(&volume_1).unwrap();
+    fs::remove_file(&volume_1).unwrap();
+
+    Command::cargo_bin("tzap")
+        .unwrap()
+        .args(["verify", "--keyfile", keyfile.to_str().unwrap(), "--write-repaired", volume_0.to_str().unwrap(), volume_2.to_str().unwrap()])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("reconstructed volume"))
+        .stdout(predicate::str::contains("striped.fixed.vol001.tzap"));
+
+    assert!(!volume_1.exists());
+    assert!(fixed_1.exists());
+    assert_eq!(fs::read(&fixed_1).unwrap(), expected_missing_volume);
+
+    fs::remove_file(&fixed_1).unwrap();
+    let json_output = Command::cargo_bin("tzap")
+        .unwrap()
+        .args(["verify", "--json", "--keyfile", keyfile.to_str().unwrap(), "--write-repaired", volume_0.to_str().unwrap(), volume_2.to_str().unwrap()])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let value: Value = serde_json::from_slice(&json_output).unwrap();
+    let repaired_outputs = value.get("repaired_outputs").unwrap().as_array().unwrap();
+    assert_eq!(repaired_outputs.len(), 1);
+    assert_eq!(repaired_outputs[0].get("reconstructed").and_then(Value::as_bool), Some(true));
+    assert_eq!(repaired_outputs[0].get("volume_index").and_then(Value::as_u64), Some(1));
+
+    Command::cargo_bin("tzap")
+        .unwrap()
+        .args(["verify", "--keyfile", keyfile.to_str().unwrap(), volume_0.to_str().unwrap(), fixed_1.to_str().unwrap(), volume_2.to_str().unwrap()])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("(3 volume(s), 1 file(s))"));
+}
+
+#[test]
 fn cli_verify_missing_unrecoverable_volume_reports_missing_volume() {
     let temp = tempdir().unwrap();
     let keyfile = temp.path().join("key.hex");
@@ -661,12 +821,82 @@ fn cli_verify_missing_unrecoverable_volume_reports_missing_volume() {
         .success();
     fs::remove_file(&volume_1).unwrap();
 
+    let fixed_1 = numbered_volume_path(&temp.path().join("unrecoverable.fixed.tzap"), 1);
     Command::cargo_bin("tzap")
         .unwrap()
-        .args(["verify", "--keyfile", keyfile.to_str().unwrap(), volume_0.to_str().unwrap()])
+        .args(["verify", "--keyfile", keyfile.to_str().unwrap(), "--write-repaired", volume_0.to_str().unwrap()])
         .assert()
         .code(11)
         .stderr(predicate::str::contains("missing-volume"));
+    assert!(!fixed_1.exists());
+}
+
+#[test]
+fn cli_verify_does_not_publish_unrecoverable_damage_and_salvage_stays_available() {
+    let temp = tempdir().unwrap();
+    let keyfile = temp.path().join("key.hex");
+    let damaged_input = temp.path().join("damaged.bin");
+    let good_input = temp.path().join("good.txt");
+    let archive = temp.path().join("salvage.tzap");
+    let fixed = temp.path().join("salvage.fixed.tzap");
+    let output = temp.path().join("salvaged");
+    let mut state = 0x9e37_79b9u32;
+    let damaged = (0..2_400_000)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            (state >> 24) as u8
+        })
+        .collect::<Vec<_>>();
+    fs::write(&keyfile, KEY_HEX).unwrap();
+    fs::write(&damaged_input, &damaged).unwrap();
+    fs::write(&good_input, b"intact file remains salvageable\n").unwrap();
+    Command::cargo_bin("tzap")
+        .unwrap()
+        .args([
+            "create",
+            "--keyfile",
+            keyfile.to_str().unwrap(),
+            "-o",
+            archive.to_str().unwrap(),
+            damaged_input.to_str().unwrap(),
+            good_input.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+
+    let mut archive_bytes = fs::read(&archive).unwrap();
+    corrupt_first_n_record_payloads_of_kind(&mut archive_bytes, BlockKind::PayloadData, 3);
+    fs::write(&archive, archive_bytes).unwrap();
+
+    Command::cargo_bin("tzap")
+        .unwrap()
+        .args(["verify", "--keyfile", keyfile.to_str().unwrap(), "--write-repaired", archive.to_str().unwrap()])
+        .assert()
+        .failure();
+    assert!(!fixed.exists());
+
+    let json_output = Command::cargo_bin("tzap")
+        .unwrap()
+        .args(["verify", "--json", "--keyfile", keyfile.to_str().unwrap(), "--write-repaired", archive.to_str().unwrap()])
+        .assert()
+        .failure()
+        .get_output()
+        .stdout
+        .clone();
+    let value: Value = serde_json::from_slice(&json_output).unwrap();
+    assert_eq!(value.get("ok").and_then(Value::as_bool), Some(false));
+    assert_eq!(value.get("error").and_then(|error| error.get("label")).and_then(Value::as_str), Some("missing-volume"));
+    assert!(!fixed.exists());
+
+    Command::cargo_bin("tzap")
+        .unwrap()
+        .args(["extract", "--salvage", "--keyfile", keyfile.to_str().unwrap(), "--directory", output.to_str().unwrap(), archive.to_str().unwrap()])
+        .assert()
+        .code(4);
+    assert_eq!(fs::read(output.join("good.txt")).unwrap(), b"intact file remains salvageable\n");
+    assert!(!output.join("damaged.bin").exists());
 }
 
 #[test]

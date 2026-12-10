@@ -16,9 +16,9 @@ use crate::entry_metadata::{CAPTURE_PARTIAL, EXTENDED_METADATA_V1, HAS_AUXILIARY
 use crate::fec::encode_parity_gf16;
 use crate::format::{
     root_auth_spec_id_for_revision, AeadAlgo, ArchiveWriteError, BlockKind, CompressionAlgo, FecAlgo, FormatError, KdfAlgo, BLOCK_RECORD_FRAMING_LEN,
-    BOOTSTRAP_SIDECAR_HEADER_LEN, CRYPTO_EXTENSION_HEADER_LEN, CRYPTO_HEADER_FIXED_LEN, CRYPTO_HEADER_HMAC_LEN, FORMAT_VERSION, MANIFEST_FOOTER_LEN,
-    READER_MAX_CMRA_PARITY_PCT, READER_MAX_ROOT_AUTH_AUTHENTICATOR_VALUE_LEN, READER_MAX_ROOT_AUTH_FOOTER_LEN, READER_MAX_ROOT_AUTH_SIGNER_IDENTITY_LEN,
-    VOLUME_FORMAT_REV_45, VOLUME_HEADER_LEN, VOLUME_TRAILER_LEN,
+    BOOTSTRAP_SIDECAR_HEADER_LEN, CRITICAL_RECOVERY_LOCATOR_LEN, CRYPTO_EXTENSION_HEADER_LEN, CRYPTO_HEADER_FIXED_LEN, CRYPTO_HEADER_HMAC_LEN, FORMAT_VERSION,
+    MANIFEST_FOOTER_LEN, READER_MAX_CMRA_PARITY_PCT, READER_MAX_ROOT_AUTH_AUTHENTICATOR_VALUE_LEN, READER_MAX_ROOT_AUTH_FOOTER_LEN,
+    READER_MAX_ROOT_AUTH_SIGNER_IDENTITY_LEN, VOLUME_FORMAT_REV_45, VOLUME_HEADER_LEN, VOLUME_TRAILER_LEN,
 };
 use crate::metadata::{
     hash_prefix, validate_file_path_bytes, DirectoryHintEntry, DirectoryHintShardEntry, DirectoryHintTableHeader, EnvelopeEntry, FileEntry, FrameEntry,
@@ -32,8 +32,8 @@ use crate::root_auth::{
     CriticalMetadataDigestInputs, FecLayoutObjectRow,
 };
 use crate::wire::{
-    BlockRecord, BootstrapSidecarHeader, CriticalMetadataImage, CriticalMetadataRecoveryHeader, CriticalMetadataRecoveryShard, CryptoHeader, CryptoHeaderFixed,
-    ManifestFooter, RootAuthFooterV1, SerializedRegion, VolumeTrailer,
+    BlockRecord, BootstrapSidecarHeader, CriticalMetadataImage, CriticalMetadataRecoveryHeader, CriticalMetadataRecoveryShard, CriticalRecoveryLocator,
+    CryptoHeader, CryptoHeaderFixed, ManifestFooter, RootAuthFooterV1, SerializedRegion, VolumeTrailer,
 };
 
 pub(crate) const TAR_BLOCK_LEN: usize = 512;
@@ -1682,6 +1682,12 @@ pub(crate) struct BuiltCmra {
     pub image_sha256: [u8; 32],
 }
 
+pub(crate) struct BuiltCmraAndLocators {
+    pub cmra: BuiltCmra,
+    pub mirror_locator: [u8; CRITICAL_RECOVERY_LOCATOR_LEN],
+    pub final_locator: [u8; CRITICAL_RECOVERY_LOCATOR_LEN],
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct CmraBuildInput<'a> {
     pub volume_format_rev: u16,
@@ -1701,6 +1707,30 @@ pub(crate) struct CmraBuildInput<'a> {
     pub archive_uuid: [u8; 16],
     pub session_id: [u8; 16],
     pub volume_index: u32,
+}
+
+/// Build the v45 critical metadata recovery area and its two terminal locators.
+/// Keep locator sequencing and fields shared by archive creation and repair.
+pub(crate) fn build_v45_cmra_and_locators(input: CmraBuildInput<'_>) -> Result<BuiltCmraAndLocators, FormatError> {
+    let cmra = build_v45_cmra(input)?;
+    let locator = CriticalRecoveryLocator {
+        volume_format_rev: input.volume_format_rev,
+        cmra_offset: input.cmra_offset,
+        cmra_length: u32_len(cmra.bytes.len(), "CMRA")?,
+        volume_trailer_offset: input.trailer_offset,
+        body_bytes_before_cmra: input.cmra_offset,
+        archive_uuid_hint: input.archive_uuid,
+        session_id_hint: input.session_id,
+        volume_index_hint: input.volume_index,
+        locator_sequence: 1,
+        cmra_shard_size: cmra.shard_size,
+        cmra_data_shard_count: cmra.data_shard_count,
+        cmra_parity_shard_count: cmra.parity_shard_count,
+        cmra_image_length: cmra.image_length,
+        cmra_image_sha256: cmra.image_sha256,
+        locator_crc32c: 0,
+    };
+    Ok(BuiltCmraAndLocators { cmra, mirror_locator: locator.to_bytes(), final_locator: CriticalRecoveryLocator { locator_sequence: 0, ..locator }.to_bytes() })
 }
 
 pub(crate) fn build_v45_cmra(input: CmraBuildInput<'_>) -> Result<BuiltCmra, FormatError> {

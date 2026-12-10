@@ -268,6 +268,7 @@ pub(crate) fn run_verify(quiet: bool, args: VerifyArgs) -> Result<()> {
             return Err(err);
         }
     };
+    let repair_credentials = write_repaired.then(|| credentials.clone());
     let opened_selection_result = open_archive_selection(&selection, credentials, bootstrap.as_deref(), reader_options);
     let opened_selection = match opened_selection_result.with_context(|| format!("failed to open archive {first}")) {
         Ok(opened) => opened,
@@ -324,7 +325,20 @@ pub(crate) fn run_verify(quiet: bool, args: VerifyArgs) -> Result<()> {
                 emit_entry_metadata_diagnostics(quiet, &entries)?;
             }
             let repaired_outputs = if write_repaired {
-                match write_repaired_archive_copies(&opened_selection.volumes, &opened) {
+                let repair_result = opened.repair_plan().context("failed to prepare archive repair plan").and_then(|repair_plan| {
+                    write_repaired_archive_copies(&opened_selection.volumes, &opened, &repair_plan, |candidate_paths| {
+                        let candidate_selection = ArchiveInputSelection { paths: candidate_paths.to_vec(), autodiscovered: false };
+                        let credentials = repair_credentials.as_ref().ok_or_else(|| anyhow!("repair credentials were not retained"))?.clone();
+                        let candidate = open_archive_selection(&candidate_selection, credentials, None, reader_options)?;
+                        let candidate_content = candidate.opened.verify_content().context("fixed candidate content verification failed")?;
+                        verify_opened_root_auth(&candidate.opened, &candidate_content, trusted_public_key.as_deref(), &trusted_ca_cert, trusted_system_roots)?;
+                        if !candidate.opened.repair_plan()?.is_empty() {
+                            return Err(anyhow!("fixed candidate still requires recovery after reopening"));
+                        }
+                        Ok(())
+                    })
+                });
+                match repair_result {
                     Ok(outputs) => outputs,
                     Err(err) => {
                         if json {
@@ -375,6 +389,8 @@ pub(crate) fn run_verify(quiet: bool, args: VerifyArgs) -> Result<()> {
                             "path": output.path.clone(),
                             "volume_index": output.volume_index,
                             "repaired_block_count": output.repaired_block_count,
+                            "repaired_metadata_region_count": output.repaired_metadata_region_count,
+                            "reconstructed": output.reconstructed,
                         }))
                         .collect::<Vec<_>>());
                 }
@@ -405,10 +421,19 @@ pub(crate) fn run_verify(quiet: bool, args: VerifyArgs) -> Result<()> {
             }
             if write_repaired {
                 if repaired_outputs.is_empty() {
-                    emit_success_stdout(quiet, "no repaired output written; no recoverable block damage found")?;
+                    emit_success_stdout(quiet, "no fixed output written; no recoverable damage found")?;
                 } else {
                     for output in repaired_outputs {
-                        emit_success_stdout(quiet, &format!("wrote repaired volume copy {} ({} block(s))", output.path, output.repaired_block_count))?;
+                        emit_success_stdout(
+                            quiet,
+                            &format!(
+                                "wrote fixed volume copy {} ({} BlockRecord(s), {} metadata region(s){})",
+                                output.path,
+                                output.repaired_block_count,
+                                output.repaired_metadata_region_count,
+                                if output.reconstructed { ", reconstructed volume" } else { "" }
+                            ),
+                        )?;
                     }
                 }
             }

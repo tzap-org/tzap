@@ -13,7 +13,8 @@ use crate::root_auth::{
     root_auth_descriptor_digest_for_revision, signer_identity_digest, ArchiveRootInputs, DataBlockMerkleLeaf,
 };
 use crate::wire::{
-    compute_key_wrap_table_digest, BlockRecord, CryptoHeader, CryptoHeaderFixed, KeyWrapTableV1, ManifestFooter, RootAuthFooterV1, VolumeHeader, VolumeTrailer,
+    compute_key_wrap_table_digest, BlockRecord, CriticalMetadataImage, CryptoHeader, CryptoHeaderFixed, KeyWrapTableV1, ManifestFooter, RootAuthFooterV1,
+    VolumeHeader, VolumeTrailer,
 };
 
 /// Credentials for a seekable archive that does not use RecipientWrap.
@@ -147,6 +148,7 @@ pub(crate) struct ParsedSeekableReadAtVolume {
     pub(crate) root_auth_footer: Option<RootAuthFooterV1>,
     pub(crate) root_auth_footer_bytes: Option<Vec<u8>>,
     pub(crate) volume_trailer: VolumeTrailer,
+    pub(crate) critical_metadata_image: CriticalMetadataImage,
     pub(crate) block_records_start: u64,
 }
 
@@ -767,6 +769,7 @@ pub(crate) fn finish_parse_seekable_read_at_volume(
         root_auth_footer: terminal.root_auth_footer,
         root_auth_footer_bytes: terminal.root_auth_footer_bytes,
         volume_trailer,
+        critical_metadata_image: terminal.image,
         block_records_start,
     })
 }

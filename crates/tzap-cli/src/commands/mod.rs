@@ -2,7 +2,7 @@ use super::*;
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{self, IsTerminal, Read, Seek, SeekFrom, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -15,7 +15,7 @@ use rand::RngCore;
 use tzap_core::format::{FormatError, FORMAT_VERSION, VOLUME_FORMAT_REV_45};
 use tzap_core::reader::RecipientWrapRecordContext;
 use tzap_core::{
-    volume_file, ArchiveRepairPatch, KdfParams, MasterKey, NonSeekableReaderOptions, OpenedArchive, ReaderOptions, SeekableArchiveKey, SeekableVolumeInputs,
+    volume_file, ArchiveRepairPlan, KdfParams, MasterKey, NonSeekableReaderOptions, OpenedArchive, ReaderOptions, SeekableArchiveKey, SeekableVolumeInputs,
     VolumeOpenReport, WriterOptions,
 };
 use tzap_plugin_keywrap::{
@@ -139,6 +139,8 @@ pub(crate) struct RepairedArchiveOutput {
     pub(crate) path: String,
     pub(crate) volume_index: u32,
     pub(crate) repaired_block_count: usize,
+    pub(crate) repaired_metadata_region_count: usize,
+    pub(crate) reconstructed: bool,
 }
 
 pub(crate) fn resolve_archive_input_paths(primary: &str, additional: &[String], allow_autodiscovery: bool) -> Result<ArchiveInputSelection> {
@@ -174,78 +176,99 @@ pub(crate) fn open_volume_inputs_from_paths(paths: &[String]) -> Result<Vec<File
     paths.iter().map(|path| File::open(path).with_context(|| format!("failed to read archive {path}"))).collect()
 }
 
-pub(crate) fn write_repaired_archive_copies(volumes: &[OpenedArchiveVolume], opened: &OpenedArchive) -> Result<Vec<RepairedArchiveOutput>> {
-    let patches = opened.repair_patches().context("failed to prepare repaired archive output")?;
-    if patches.is_empty() {
+pub(crate) fn write_repaired_archive_copies<F>(
+    volumes: &[OpenedArchiveVolume],
+    opened: &OpenedArchive,
+    repair_plan: &ArchiveRepairPlan<'_>,
+    mut verify_candidate_set: F,
+) -> Result<Vec<RepairedArchiveOutput>>
+where
+    F: FnMut(&[String]) -> Result<()>,
+{
+    if repair_plan.is_empty() {
         return Ok(Vec::new());
     }
 
     let source_by_volume = volumes.iter().map(|volume| (volume.volume_index, &volume.source)).collect::<BTreeMap<_, _>>();
 
-    let mut patches_by_volume = BTreeMap::<u32, Vec<&ArchiveRepairPatch>>::new();
-    for patch in &patches {
-        patches_by_volume.entry(patch.volume_index).or_default().push(patch);
-    }
-
+    let reference_path = volumes.first().ok_or_else(|| anyhow!("repair output has no source volume"))?.source.path.clone();
+    let stripe_width = opened.volume_header.stripe_width;
     let mut jobs = Vec::new();
-    for (volume_index, volume_patches) in patches_by_volume {
-        let source = *source_by_volume.get(&volume_index).ok_or_else(|| anyhow!("repair output references unavailable volume index {volume_index}"))?;
-        let output_path = repaired_archive_output_path(&source.path)?;
+    for &volume_index in repair_plan.volume_indexes() {
+        let output_reference = source_by_volume.get(&volume_index).map(|source| source.path.as_str()).unwrap_or(&reference_path);
+        let output_path = fixed_archive_volume_output_path(output_reference, stripe_width, volume_index)?;
         if output_path.exists() {
-            return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("repaired output already exists: {}", output_path.display())).into());
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("fixed output already exists: {}", output_path.display())).into());
         }
-        jobs.push((volume_index, source, output_path, volume_patches));
+        jobs.push((volume_index, output_path));
     }
 
-    let mut outputs: Vec<RepairedArchiveOutput> = Vec::new();
-    for (volume_index, source, output_path, volume_patches) in jobs {
+    let mut staged: Vec<(u32, tempfile::NamedTempFile, PathBuf, usize, usize, bool)> = Vec::new();
+    for (volume_index, output_path) in jobs {
         let parent = output_path.parent().filter(|path| !path.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
         let mut temp = tempfile::Builder::new()
-            .prefix(".tzap-repaired-")
+            .prefix(".tzap-fixed-")
             .suffix(".partial")
             .tempfile_in(parent)
-            .with_context(|| format!("failed to create temporary repaired output in {}", parent.display()))?;
-        let mut input = source.file.as_ref();
-        input.rewind().with_context(|| format!("failed to rewind archive volume {}", source.path))?;
-        io::copy(&mut input, temp.as_file_mut()).with_context(|| format!("failed to copy archive volume {} to {}", source.path, output_path.display()))?;
-
-        for patch in &volume_patches {
-            temp.as_file_mut()
-                .seek(SeekFrom::Start(patch.record_offset))
-                .with_context(|| format!("failed to seek repaired output {} to offset {}", output_path.display(), patch.record_offset))?;
-            temp.as_file_mut()
-                .write_all(&patch.record_bytes)
-                .with_context(|| format!("failed to write repaired block {} to {}", patch.block_index, output_path.display()))?;
-        }
-        temp.as_file_mut().flush().with_context(|| format!("failed to flush repaired output {}", output_path.display()))?;
+            .with_context(|| format!("failed to create temporary fixed output in {}", parent.display()))?;
+        let report = repair_plan
+            .write_repaired_volume(volume_index, temp.as_file_mut())
+            .with_context(|| format!("failed to write fixed archive volume {volume_index}"))?;
         temp.as_file_mut().sync_all().with_context(|| format!("failed to sync repaired output {}", output_path.display()))?;
+        staged.push((volume_index, temp, output_path, report.repaired_block_record_count, report.repaired_metadata_region_count, report.reconstructed));
+    }
 
+    let staged_paths = staged.iter().map(|(index, temp, _, _, _, _)| (*index, temp.path().to_string_lossy().into_owned())).collect::<BTreeMap<_, _>>();
+    let mut candidate_paths = Vec::with_capacity(stripe_width as usize);
+    for volume_index in 0..stripe_width {
+        if let Some(path) = staged_paths.get(&volume_index) {
+            candidate_paths.push(path.clone());
+        } else if let Some(source) = source_by_volume.get(&volume_index) {
+            candidate_paths.push(source.path.clone());
+        } else {
+            return Err(anyhow!("repair candidate set is missing volume {volume_index}"));
+        }
+    }
+    verify_candidate_set(&candidate_paths).context("fixed archive candidate failed independent verification")?;
+
+    let mut outputs: Vec<RepairedArchiveOutput> = Vec::new();
+    for (volume_index, temp, output_path, repaired_block_count, repaired_metadata_region_count, reconstructed) in staged {
         if let Err(error) = temp.persist_noclobber(&output_path) {
             for output in &outputs {
                 let _ = fs::remove_file(&output.path);
             }
-            return Err(error.error).with_context(|| format!("failed to publish repaired output {}", output_path.display()));
+            return Err(error.error).with_context(|| format!("failed to publish fixed output {}", output_path.display()));
         }
-        outputs.push(RepairedArchiveOutput { path: output_path.to_string_lossy().into_owned(), volume_index, repaired_block_count: volume_patches.len() });
+        outputs.push(RepairedArchiveOutput {
+            path: output_path.to_string_lossy().into_owned(),
+            volume_index,
+            repaired_block_count,
+            repaired_metadata_region_count,
+            reconstructed,
+        });
     }
 
     Ok(outputs)
 }
 
-pub(crate) fn repaired_archive_output_path(input: &str) -> Result<PathBuf> {
+pub(crate) fn fixed_archive_volume_output_path(input: &str, stripe_width: u32, volume_index: u32) -> Result<PathBuf> {
     let path = Path::new(input);
     let file_name = path.file_name().and_then(|file_name| file_name.to_str()).ok_or_else(|| anyhow!("archive path has no UTF-8 file name: {input}"))?;
-    let repaired_name = if let Some(pattern) = volume_file::parse_volume_file_name(file_name) {
-        volume_file::volume_file_name(&format!("{}.repaired", pattern.base), pattern.volume_index)
-    } else {
+    let fixed_name = if let Some(pattern) = volume_file::parse_volume_file_name(file_name) {
+        volume_file::volume_file_name(&format!("{}.fixed", pattern.base), usize::try_from(volume_index).context("volume index overflow")?)
+    } else if stripe_width > 1 {
         let base = volume_file::multi_volume_base_name(file_name);
-        if base != file_name {
-            format!("{base}.repaired.tzap")
+        volume_file::volume_file_name(&format!("{base}.fixed"), usize::try_from(volume_index).context("volume index overflow")?)
+    } else {
+        let fixed_name = if let Some(extension) = path.extension().and_then(|extension| extension.to_str()) {
+            let stem = path.file_stem().and_then(|stem| stem.to_str()).ok_or_else(|| anyhow!("archive path has no UTF-8 stem: {input}"))?;
+            format!("{stem}.fixed.{extension}")
         } else {
-            format!("{file_name}.repaired")
-        }
+            format!("{file_name}.fixed")
+        };
+        fixed_name
     };
-    Ok(path.with_file_name(repaired_name))
+    Ok(path.with_file_name(fixed_name))
 }
 
 pub(crate) fn discover_volume_siblings(primary: &Path, base: &str) -> Result<Vec<String>> {
@@ -706,6 +729,16 @@ pub(crate) enum ArchiveOpenKey {
     Unencrypted,
 }
 
+impl Clone for ArchiveOpenKey {
+    fn clone(&self) -> Self {
+        match self {
+            Self::MasterKey(key) => Self::MasterKey(key.clone()),
+            Self::Passphrase(passphrase) => Self::Passphrase(Zeroizing::new(passphrase.to_string())),
+            Self::Unencrypted => Self::Unencrypted,
+        }
+    }
+}
+
 impl ArchiveOpenKey {
     pub(crate) fn as_core_key(&self) -> SeekableArchiveKey<'_> {
         match self {
@@ -719,6 +752,15 @@ impl ArchiveOpenKey {
 pub(crate) enum ArchiveOpenCredentials<'a> {
     Key(ArchiveOpenKey),
     Recipient(&'a str),
+}
+
+impl Clone for ArchiveOpenCredentials<'_> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Key(key) => Self::Key(key.clone()),
+            Self::Recipient(path) => Self::Recipient(path),
+        }
+    }
 }
 
 pub(crate) fn load_archive_open_credentials<'a>(

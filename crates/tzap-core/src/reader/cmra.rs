@@ -1244,8 +1244,8 @@ pub(crate) fn recover_cmra(
     let (tuple, header_hints) = recover_cmra_header_tuple(header_bytes, locator_tuple)?;
     validate_cmra_decoder_tuple(tuple)?;
     let cmra_length = cmra_serialized_length(tuple)?;
-    let cmra_len = to_usize(cmra_length, "CMRA")?;
-    let cmra_bytes = slice(bytes, offset, cmra_len, "CMRA")?;
+    let expected_end = checked_add(offset, to_usize(cmra_length, "CMRA")?, "CMRA")?;
+    let cmra_bytes = bytes.get(offset..expected_end.min(bytes.len())).ok_or(FormatError::InvalidArchive("CMRA offset is outside archive"))?;
     recover_cmra_from_bytes(cmra_bytes, tuple, header_hints, cmra_length, mode)
 }
 
@@ -1259,7 +1259,8 @@ pub(crate) fn recover_cmra_read_at(
     let (tuple, header_hints) = recover_cmra_header_tuple(&header_bytes, locator_tuple)?;
     validate_cmra_decoder_tuple(tuple)?;
     let cmra_length = cmra_serialized_length(tuple)?;
-    let cmra_bytes = read_at_vec(reader, cmra_offset, to_usize(cmra_length, "CMRA")?, "CMRA")?;
+    let available_length = reader.len()?.saturating_sub(cmra_offset).min(cmra_length);
+    let cmra_bytes = read_at_vec(reader, cmra_offset, to_usize(available_length, "CMRA")?, "CMRA")?;
     recover_cmra_from_bytes(&cmra_bytes, tuple, header_hints, cmra_length, mode)
 }
 
@@ -1292,9 +1293,13 @@ pub(crate) fn recover_cmra_from_bytes(
     let shard_size = tuple.shard_size as usize;
     let mut data_shards = vec![None; tuple.data_shard_count as usize];
     let mut parity_shards = vec![None; tuple.parity_shard_count as usize];
+    let row_len = CRITICAL_METADATA_RECOVERY_SHARD_HEADER_LEN.checked_add(shard_size).ok_or(FormatError::InvalidArchive("CMRA shard length overflow"))?;
     let mut cursor = CRITICAL_METADATA_RECOVERY_HEADER_LEN;
     for idx in 0..(tuple.data_shard_count as usize + tuple.parity_shard_count as usize) {
-        let raw = slice(cmra_bytes, cursor, CRITICAL_METADATA_RECOVERY_SHARD_HEADER_LEN + shard_size, "CriticalMetadataRecoveryShard")?;
+        let end = checked_add(cursor, row_len, "CriticalMetadataRecoveryShard")?;
+        let Some(raw) = cmra_bytes.get(cursor..end) else {
+            break;
+        };
         let shard = CriticalMetadataRecoveryShard::parse(raw, shard_size).ok();
         if let Some(shard) = shard {
             validate_cmra_shard(&shard, idx, tuple)?;
@@ -1307,7 +1312,7 @@ pub(crate) fn recover_cmra_from_bytes(
                 *parity_slot = Some(shard.payload);
             }
         }
-        cursor = checked_add(cursor, CRITICAL_METADATA_RECOVERY_SHARD_HEADER_LEN + shard_size, "CriticalMetadataRecoveryShard")?;
+        cursor = end;
     }
     let repaired = repair_data_gf16(&data_shards, &parity_shards, shard_size)?;
     let mut image_bytes = Vec::with_capacity(tuple.image_length as usize);

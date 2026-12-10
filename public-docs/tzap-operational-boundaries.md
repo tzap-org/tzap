@@ -346,38 +346,67 @@ file-backed `ArchiveReadAt` APIs benefit from the same repair behavior.
 
 ## Verify repaired copies
 
-Key-holding `tzap verify` can write repaired sibling copies for volumes that
-contain recoverable BlockRecord damage. For file-backed v45 inputs, this
-includes CRC failures and malformed fixed slots such as a damaged `TZBK` marker
-or reserved BlockRecord bytes after `tzap` has recovered the archive layout:
+Key-holding `tzap verify` can write separate fixed sibling copies for present
+volumes with recoverable BlockRecord or critical-metadata damage, and can
+reconstruct a missing volume when all required bytes are recoverable. For
+file-backed v45 inputs, this includes CRC failures, malformed fixed slots such
+as a damaged `TZBK` marker or reserved BlockRecord bytes, recovered critical
+metadata, and CMRA/locator copies. A truncated final CMRA shard row can also be
+recovered when the remaining CMRA parity is sufficient:
 
 ```sh
 tzap verify --keyfile project.key --write-repaired archive.tzap
-# writes archive.repaired.tzap when recoverable damage was found
+# writes archive.fixed.tzap when recoverable damage was found
 
 tzap verify --keyfile project.key --write-repaired archive.vol003.tzap
-# writes archive.repaired.vol003.tzap when that volume had recoverable damage
+# writes archive.fixed.vol003.tzap when that volume had recoverable damage
 ```
+
+For a multi-volume archive, supply the complete set of existing volumes. If a
+volume is absent but reconstructible, TZAP writes its fixed sibling, for
+example `archive.fixed.vol003.tzap`; the absent original path remains absent.
+After success, users can manually replace the corresponding damaged or missing
+volume with its fixed copy.
 
 Operational shape:
 
 - Original archive files are never modified.
-- Only volumes with repaired BlockRecords are copied and patched.
+- Only damaged or missing volumes are emitted as fixed copies; intact volumes
+  remain the original inputs.
+- The command reopens the candidate set and runs full content verification
+  before publishing any fixed copies. It also applies the requested RootAuth
+  verification.
 - Existing repaired output paths are not overwritten.
 - `--write-repaired` requires key-holding, file-backed verify.
 - `--write-repaired` is rejected with archive stdin, `--public-no-key`, and
   `--bootstrap`.
-- A complete volume set is required for repaired output. Missing-volume
-  recovery can prove data is still recoverable, but it does not synthesize a
-  replacement archive volume in this mode.
+- If the archive cannot be completely repaired and verified, the command fails
+  without publishing fixed outputs. This includes damage beyond the configured
+  FEC budget or unrecoverable metadata.
+- Exit behavior: `0` means verification succeeded; with no recoverable changes,
+  no fixed copy is written. Unrecoverable archive damage returns exit `11`
+  (`corrupt-archive`), with diagnostics such as `missing-volume` when relevant.
+  If you switch to `extract --salvage`, exit `4` means partial salvage; inspect
+  the extracted files and diagnostics before using them.
+- Outputs are published only after validation, using collision-safe sibling
+  files. If a filesystem error occurs during a multi-file publish, TZAP removes
+  copies already published during that invocation when possible. A machine or
+  process failure during that short publish phase can still leave a subset of
+  verified copies; a successful command indicates the complete set was written.
+- The reusable repair API is in `tzap-core`. Downstream callers should compute
+  one `ArchiveRepairPlan` with `OpenedArchive::repair_plan()`, use that plan to
+  write every fixed volume to an empty seekable sink, then reopen and verify
+  their exact candidate set before treating it as fixed.
 
 What to do:
 
 - Run ordinary `tzap verify` first when you only need an integrity check.
-- Add `--write-repaired` when verify succeeds through recovery and you want a
-  clean sibling file to replace the damaged volume manually.
-- For bootstrap-assisted single-volume damage, extract and recreate the archive
-  until bootstrap repair output is added as a separate feature.
+- Add `--write-repaired` when you want clean sibling volume files to replace
+  damaged or reconstructible missing volumes manually.
+- If complete repair fails, use `extract --salvage` to retrieve independently
+  recoverable files. Salvaged files are not a fixed archive and do not replace
+  the original volume set.
+- Bootstrap-assisted repair output is not supported by this mode.
 
 ## Sequential reader and provisional output
 

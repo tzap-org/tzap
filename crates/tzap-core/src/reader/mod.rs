@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
-use std::io::Write;
+use std::io::{self, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -12,7 +12,7 @@ use crate::entry_metadata::ArchiveTimestamp;
 use crate::fec::{encode_parity_gf16, repair_data_gf16};
 use crate::format::{
     AeadAlgo, ArchiveEntryDisposition, ArchiveEntryOutcome, ArchiveEntryStage, BlockKind, ExtractError, FormatError, KdfAlgo, VolumeFormatRevision,
-    CRYPTO_HEADER_HMAC_LEN, MASTER_KEY_LEN, READER_MAX_ENVELOPE_TARGET_SIZE, VOLUME_HEADER_LEN,
+    CRYPTO_HEADER_HMAC_LEN, MANIFEST_FOOTER_LEN, MASTER_KEY_LEN, READER_MAX_ENVELOPE_TARGET_SIZE, VOLUME_HEADER_LEN, VOLUME_TRAILER_LEN,
 };
 use crate::metadata::{
     normalize_lookup_file_path, DirectoryHintShardEntry, DirectoryHintTable, EnvelopeEntry, FileEntry, FrameEntry, IndexRoot, IndexShard, MetadataLimits,
@@ -33,7 +33,7 @@ use crate::tar_model::{
     MetadataVerificationReport, NoopTarStreamObserver, OwnedTarMember, SafeExtractionOptions, StreamedEntryRestore, StreamingMemberExpectation, TarEntryKind,
     TarMemberGroupReader, TarStreamFilesystemRestoreObserver, TarStreamObserver, TarStreamSummaryValidator, ValidatingRestoreObserver,
 };
-use crate::wire::{BlockRecord, CryptoHeader, CryptoHeaderFixed, ManifestFooter, RootAuthFooterV1, VolumeHeader, VolumeTrailer};
+use crate::wire::{BlockRecord, CriticalMetadataImage, CryptoHeader, CryptoHeaderFixed, ManifestFooter, RootAuthFooterV1, VolumeHeader, VolumeTrailer};
 
 pub mod cmra;
 mod salvage;
@@ -398,6 +398,65 @@ pub struct ArchiveRepairPatch {
     pub record_bytes: Vec<u8>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchiveRepairMetadataPatch {
+    pub volume_index: u32,
+    pub region_type: u16,
+    pub offset: u64,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchiveRepairVolumeReport {
+    pub volume_index: u32,
+    pub reconstructed: bool,
+    pub repaired_block_record_count: usize,
+    pub repaired_metadata_region_count: usize,
+    pub output_length: u64,
+}
+
+/// A reusable snapshot of all repairs recoverable from an opened archive.
+/// Compute it once, then write any number of fixed volume copies from it.
+pub struct ArchiveRepairPlan<'a> {
+    archive: &'a OpenedArchive,
+    block_patches: Vec<ArchiveRepairPatch>,
+    metadata_patches: Vec<ArchiveRepairMetadataPatch>,
+    volume_indexes: Vec<u32>,
+    total_block_count: u64,
+}
+
+impl ArchiveRepairPlan<'_> {
+    pub fn block_patches(&self) -> &[ArchiveRepairPatch] {
+        &self.block_patches
+    }
+
+    pub fn metadata_patches(&self) -> &[ArchiveRepairMetadataPatch] {
+        &self.metadata_patches
+    }
+
+    pub fn volume_indexes(&self) -> &[u32] {
+        &self.volume_indexes
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.volume_indexes.is_empty()
+    }
+
+    /// Writes one planned volume to an empty seekable sink.
+    /// Reopen and verify the complete candidate volume set before treating it as fixed.
+    pub fn write_repaired_volume<W: Write + Seek>(&self, volume_index: u32, output: &mut W) -> Result<ArchiveRepairVolumeReport, ArchiveRepairOutputError> {
+        self.archive.write_repaired_volume_from_plan(self, volume_index, output)
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ArchiveRepairOutputError {
+    #[error("archive repair validation failed: {0}")]
+    Format(#[from] FormatError),
+    #[error("archive repair output failed: {0}")]
+    Io(#[from] std::io::Error),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RootAuthDiagnostic {
     RootAuthContentVerified,
@@ -688,6 +747,7 @@ pub(crate) struct SeekableVolumeSource {
     block_count: u64,
     record_len: u64,
     block_size: usize,
+    critical_metadata_image: crate::wire::CriticalMetadataImage,
 }
 
 impl std::fmt::Debug for SeekableVolumeSource {
@@ -724,14 +784,15 @@ impl SeekableBlockSource {
         }
         let volume_index =
             u32::try_from(block_index % self.stripe_width as u64).map_err(|_| FormatError::InvalidArchive("BlockRecord volume index overflow"))?;
-        let Some(volume) = self.volumes.get(volume_index as usize).and_then(Option::as_ref) else {
-            return Err(FormatError::InvalidArchive("repair output requires all archive volumes"));
-        };
         let slot = block_index / self.stripe_width as u64;
-        if slot >= volume.block_count {
-            return Err(FormatError::InvalidArchive("BlockRecord global coverage has a gap"));
+        if let Some(volume) = self.volumes.get(volume_index as usize).and_then(Option::as_ref) {
+            if slot >= volume.block_count {
+                return Err(FormatError::InvalidArchive("BlockRecord global coverage has a gap"));
+            }
+            return Ok((volume_index, volume.record_offset(slot)?));
         }
-        Ok((volume_index, volume.record_offset(slot)?))
+        let template = self.volumes.iter().flatten().next().ok_or(FormatError::InvalidArchive("no source volume available for repair"))?;
+        Ok((volume_index, template.record_offset(slot)?))
     }
 
     fn block(&self, block_index: u64) -> Result<Option<BlockRecord>, FormatError> {
@@ -974,6 +1035,96 @@ where
 /// Callers receive no decoded bytes if terminal authentication fails.
 pub fn sequential_extract_tar_stream(bytes: &[u8], master_key: &MasterKey) -> Result<Vec<u8>, FormatError> {
     sequential_extract_tar_stream_with_options(bytes, master_key, ReaderOptions::default())
+}
+
+fn build_cmra_and_locators(input: crate::writer::envelope::CmraBuildInput<'_>) -> Result<Vec<(u16, u64, Vec<u8>)>, FormatError> {
+    use crate::writer::envelope::build_v45_cmra_and_locators;
+
+    let cmra_offset = input.cmra_offset;
+    let built = build_v45_cmra_and_locators(input)?;
+    let cmra_end = checked_u64_add(cmra_offset, built.cmra.bytes.len() as u64, "CMRA end")?;
+    let final_locator_offset = checked_u64_add(cmra_end, built.mirror_locator.len() as u64, "final locator")?;
+    Ok(vec![(7, cmra_offset, built.cmra.bytes), (8, cmra_end, built.mirror_locator.to_vec()), (9, final_locator_offset, built.final_locator.to_vec())])
+}
+
+fn region_matches_at(reader: &dyn ArchiveReadAt, input_length: u64, offset: u64, expected: &[u8]) -> Result<bool, FormatError> {
+    let expected_end = checked_u64_add(offset, expected.len() as u64, "repair metadata region")?;
+    if expected_end > input_length {
+        return Ok(false);
+    }
+    let mut observed = vec![0u8; expected.len()];
+    reader.read_exact_at(offset, &mut observed)?;
+    Ok(observed == expected)
+}
+
+fn writer_options_from_crypto_header(crypto_header: &CryptoHeaderFixed, closed_at_ns: i64) -> crate::writer::WriterOptions {
+    crate::writer::WriterOptions {
+        block_size: crypto_header.block_size,
+        chunk_size: crypto_header.chunk_size,
+        envelope_target_size: crypto_header.envelope_target_size,
+        stripe_width: crypto_header.stripe_width,
+        volume_loss_tolerance: crypto_header.volume_loss_tolerance,
+        bit_rot_buffer_pct: crypto_header.bit_rot_buffer_pct,
+        aead_algo: crypto_header.aead_algo,
+        fec_data_shards: crypto_header.fec_data_shards,
+        fec_parity_shards: crypto_header.fec_parity_shards,
+        index_fec_data_shards: crypto_header.index_fec_data_shards,
+        index_fec_parity_shards: crypto_header.index_fec_parity_shards,
+        index_root_fec_data_shards: crypto_header.index_root_fec_data_shards,
+        index_root_fec_parity_shards: crypto_header.index_root_fec_parity_shards,
+        max_path_length: crypto_header.max_path_length,
+        closed_at_ns,
+        ..crate::writer::WriterOptions::default()
+    }
+}
+
+fn rebuild_cmra_and_locators(image: &CriticalMetadataImage) -> Result<Vec<(u16, u64, Vec<u8>)>, FormatError> {
+    use crate::writer::envelope::CmraBuildInput;
+
+    let region = |region_type| image.region(region_type).ok_or(FormatError::InvalidArchive("missing critical metadata region"));
+    let volume_header = region(1)?;
+    let volume_header_bytes: &[u8; VOLUME_HEADER_LEN] = volume_header.bytes.as_slice().try_into().map_err(|_| FormatError::InvalidLength {
+        structure: "VolumeHeader",
+        expected: VOLUME_HEADER_LEN,
+        actual: volume_header.bytes.len(),
+    })?;
+    let crypto_header_bytes = &region(2)?.bytes;
+    let crypto_header = CryptoHeader::parse(crypto_header_bytes, image.crypto_header_length)?;
+    let manifest_region = region(3)?;
+    let manifest_footer: &[u8; MANIFEST_FOOTER_LEN] = manifest_region.bytes.as_slice().try_into().map_err(|_| FormatError::InvalidLength {
+        structure: "ManifestFooter",
+        expected: MANIFEST_FOOTER_LEN,
+        actual: manifest_region.bytes.len(),
+    })?;
+    let trailer_region = region(5)?;
+    let trailer: &[u8; VOLUME_TRAILER_LEN] = trailer_region.bytes.as_slice().try_into().map_err(|_| FormatError::InvalidLength {
+        structure: "VolumeTrailer",
+        expected: VOLUME_TRAILER_LEN,
+        actual: trailer_region.bytes.len(),
+    })?;
+    let root_auth_footer = image.region(4).map(|footer| footer.bytes.as_slice());
+    let key_wrap_table = image.region(6).map(|table| table.bytes.as_slice());
+    let options = writer_options_from_crypto_header(&crypto_header.fixed, VolumeTrailer::parse(&trailer_region.bytes)?.closed_at_ns);
+    let cmra_offset = image.body_bytes_before_cmra;
+    build_cmra_and_locators(CmraBuildInput {
+        volume_format_rev: image.volume_format_rev,
+        volume_header_bytes,
+        crypto_header: crypto_header_bytes,
+        block_count: image.block_count,
+        block_records_offset: image.block_records_offset,
+        manifest_footer_offset: image.manifest_footer_offset,
+        manifest_footer,
+        root_auth_footer_offset: (image.root_auth_footer_length != 0).then_some(image.root_auth_footer_offset),
+        root_auth_footer,
+        key_wrap_table,
+        trailer_offset: image.volume_trailer_offset,
+        trailer,
+        cmra_offset,
+        options,
+        archive_uuid: image.archive_uuid,
+        session_id: image.session_id,
+        volume_index: image.volume_index,
+    })
 }
 
 fn extraction_filesystem_is_case_insensitive(root: &Path) -> Result<bool, FormatError> {
@@ -1418,6 +1569,7 @@ impl OpenedArchive {
                 block_count: parsed.volume_trailer.block_count,
                 record_len,
                 block_size: parsed.crypto_header.block_size as usize,
+                critical_metadata_image: parsed.critical_metadata_image.clone(),
             };
             let slot = lazy_volume_slots.get_mut(volume_index).ok_or(FormatError::InvalidArchive("authenticated volume index is out of range"))?;
             *slot = Some(source);
@@ -2219,19 +2371,280 @@ impl OpenedArchive {
     }
 
     pub fn repair_patches(&self) -> Result<Vec<ArchiveRepairPatch>, FormatError> {
+        self.collect_repair_patches_and_count().map(|(patches, _)| patches)
+    }
+
+    fn collect_repair_patches_and_count(&self) -> Result<(Vec<ArchiveRepairPatch>, u64), FormatError> {
         let lazy_source = self.lazy_blocks.as_ref().ok_or(FormatError::ReaderUnsupported("repair output requires seekable archive input"))?;
-        if !lazy_source.is_complete_volume_set() {
-            return Err(FormatError::ReaderUnsupported("repair output requires all archive volumes"));
-        }
 
         let shards = self.load_all_index_shards()?;
         let rows = self.root_auth_fec_layout_rows(&shards)?;
+        let total_block_count = rows.iter().filter(|row| row.present).try_fold(0u64, |maximum, row| {
+            let object_end = row
+                .first_block_index
+                .checked_add(row.data_block_count as u64)
+                .and_then(|value| value.checked_add(row.parity_block_count as u64))
+                .ok_or(FormatError::InvalidArchive("repair BlockRecord extent overflow"))?;
+            Ok::<u64, FormatError>(maximum.max(object_end))
+        })?;
         let block_provider = self.block_provider();
         let mut patches = BTreeMap::<u64, ArchiveRepairPatch>::new();
         for row in rows.into_iter().filter(|row| row.present) {
             self.collect_repair_patches_for_object(&block_provider, lazy_source, row, &mut patches)?;
         }
-        Ok(patches.into_values().collect())
+        Ok((patches.into_values().collect(), total_block_count))
+    }
+
+    /// Returns byte-for-byte corrections for critical metadata regions recovered
+    /// from the authenticated CMRA image. The input readers remain untouched.
+    pub fn repair_metadata_patches(&self) -> Result<Vec<ArchiveRepairMetadataPatch>, FormatError> {
+        self.collect_repair_metadata_patches()
+    }
+
+    fn collect_repair_metadata_patches(&self) -> Result<Vec<ArchiveRepairMetadataPatch>, FormatError> {
+        let lazy_source = self.lazy_blocks.as_ref().ok_or(FormatError::ReaderUnsupported("repair output requires seekable archive input"))?;
+        let mut patches = Vec::new();
+        for source in lazy_source.volumes.iter().flatten() {
+            let input_length = source.reader.len()?;
+            for region in &source.critical_metadata_image.regions {
+                if !region_matches_at(source.reader.as_ref(), input_length, region.offset, &region.bytes)? {
+                    patches.push(ArchiveRepairMetadataPatch {
+                        volume_index: source.volume_index,
+                        region_type: region.region_type,
+                        offset: region.offset,
+                        bytes: region.bytes.clone(),
+                    });
+                }
+            }
+            for (region_type, offset, bytes) in rebuild_cmra_and_locators(&source.critical_metadata_image)? {
+                if !region_matches_at(source.reader.as_ref(), input_length, offset, &bytes)? {
+                    patches.push(ArchiveRepairMetadataPatch { volume_index: source.volume_index, region_type, offset, bytes });
+                }
+            }
+        }
+        Ok(patches)
+    }
+
+    /// Computes all recoverable block and critical-metadata patches once.
+    /// Reuse the returned plan when writing multiple fixed volume copies.
+    pub fn repair_plan(&self) -> Result<ArchiveRepairPlan<'_>, FormatError> {
+        let lazy_source = self.lazy_blocks.as_ref().ok_or(FormatError::ReaderUnsupported("repair output requires seekable archive input"))?;
+        let (block_patches, total_block_count) = self.collect_repair_patches_and_count()?;
+        let metadata_patches = self.collect_repair_metadata_patches()?;
+        let mut volume_indexes = BTreeSet::new();
+        volume_indexes.extend(block_patches.iter().map(|patch| patch.volume_index));
+        volume_indexes.extend(metadata_patches.iter().map(|patch| patch.volume_index));
+        volume_indexes.extend(lazy_source.volumes.iter().enumerate().filter_map(|(index, source)| source.is_none().then_some(index as u32)));
+        Ok(ArchiveRepairPlan { archive: self, block_patches, metadata_patches, volume_indexes: volume_indexes.into_iter().collect(), total_block_count })
+    }
+
+    /// Lists every volume that needs a fixed copy, including volumes that are
+    /// absent but can be reconstructed within the archive's FEC budget.
+    pub fn repair_volume_indexes(&self) -> Result<Vec<u32>, FormatError> {
+        Ok(self.repair_plan()?.volume_indexes)
+    }
+
+    /// Writes one repaired volume to an empty seekable `output`, without modifying any source.
+    /// Missing volumes are synthesized only when all BlockRecords can be
+    /// reconstructed from authenticated surviving data and configured FEC.
+    /// Reopen and verify the complete candidate volume set before treating it as fixed.
+    pub fn write_repaired_volume<W: Write + Seek>(&self, volume_index: u32, output: &mut W) -> Result<ArchiveRepairVolumeReport, ArchiveRepairOutputError> {
+        self.repair_plan()?.write_repaired_volume(volume_index, output)
+    }
+
+    fn write_repaired_volume_from_plan<W: Write + Seek>(
+        &self,
+        plan: &ArchiveRepairPlan<'_>,
+        volume_index: u32,
+        output: &mut W,
+    ) -> Result<ArchiveRepairVolumeReport, ArchiveRepairOutputError> {
+        let lazy_source = self.lazy_blocks.as_ref().ok_or(FormatError::ReaderUnsupported("repair output requires seekable archive input"))?;
+        if !std::ptr::eq(plan.archive, self) {
+            return Err(FormatError::InvalidArchive("repair plan belongs to a different opened archive").into());
+        }
+        if volume_index >= lazy_source.stripe_width {
+            return Err(FormatError::VolumeIndexOutOfRange { volume_index, stripe_width: lazy_source.stripe_width }.into());
+        }
+        if output.seek(SeekFrom::End(0))? != 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "repair output must be empty").into());
+        }
+        let volume_block_patches = plan.block_patches.iter().filter(|patch| patch.volume_index == volume_index).collect::<Vec<_>>();
+        let volume_metadata_patches = plan.metadata_patches.iter().filter(|patch| patch.volume_index == volume_index).collect::<Vec<_>>();
+        output.seek(SeekFrom::Start(0))?;
+
+        if let Some(source) = lazy_source.volumes.get(volume_index as usize).and_then(Option::as_ref) {
+            let input_length = source.reader.len()?;
+            let mut output_length = input_length;
+            let mut offset = 0u64;
+            let mut buffer = vec![0u8; 1024 * 1024];
+            while offset < input_length {
+                let amount = usize::try_from((input_length - offset).min(buffer.len() as u64)).unwrap_or(buffer.len());
+                source.reader.read_exact_at(offset, &mut buffer[..amount])?;
+                output.write_all(&buffer[..amount])?;
+                offset = checked_u64_add(offset, amount as u64, "repair copy offset")?;
+            }
+            for patch in &volume_block_patches {
+                output.seek(SeekFrom::Start(patch.record_offset))?;
+                output.write_all(&patch.record_bytes)?;
+                output_length = output_length.max(checked_u64_add(patch.record_offset, patch.record_bytes.len() as u64, "repaired BlockRecord end")?);
+            }
+            for patch in &volume_metadata_patches {
+                output.seek(SeekFrom::Start(patch.offset))?;
+                output.write_all(&patch.bytes)?;
+                output_length = output_length.max(checked_u64_add(patch.offset, patch.bytes.len() as u64, "repaired metadata region end")?);
+            }
+            output.flush()?;
+            return Ok(ArchiveRepairVolumeReport {
+                volume_index,
+                reconstructed: false,
+                repaired_block_record_count: volume_block_patches.len(),
+                repaired_metadata_region_count: volume_metadata_patches.len(),
+                output_length,
+            });
+        }
+
+        let (output_length, repaired_count) = self.write_reconstructed_volume(volume_index, output, &plan.block_patches, plan.total_block_count)?;
+        output.flush()?;
+        Ok(ArchiveRepairVolumeReport {
+            volume_index,
+            reconstructed: true,
+            repaired_block_record_count: repaired_count,
+            repaired_metadata_region_count: 0,
+            output_length,
+        })
+    }
+
+    fn write_reconstructed_volume<W: Write + Seek>(
+        &self,
+        volume_index: u32,
+        output: &mut W,
+        block_patches: &[ArchiveRepairPatch],
+        total_block_count: u64,
+    ) -> Result<(u64, usize), ArchiveRepairOutputError> {
+        use crate::writer::envelope::{build_manifest_footer, build_volume_trailer, CmraBuildInput, VolumeTrailerBuildInput};
+        use crate::writer::ObjectExtent as WriterObjectExtent;
+
+        let lazy_source = self.lazy_blocks.as_ref().ok_or(FormatError::ReaderUnsupported("repair output requires seekable archive input"))?;
+        let template = lazy_source.volumes.iter().flatten().next().ok_or(FormatError::InvalidArchive("no source volume available for reconstruction"))?;
+        if lazy_source
+            .volumes
+            .iter()
+            .flatten()
+            .any(|source| source.block_records_start != template.block_records_start || source.record_len != template.record_len)
+        {
+            return Err(FormatError::InvalidArchive("volume BlockRecord layouts differ").into());
+        }
+
+        if total_block_count == 0 {
+            return Err(FormatError::InvalidArchive("repair archive has no BlockRecords").into());
+        }
+        let block_count =
+            if total_block_count <= volume_index as u64 { 0 } else { (total_block_count - 1 - volume_index as u64) / lazy_source.stripe_width as u64 + 1 };
+
+        let image = &template.critical_metadata_image;
+        let region = |region_type| image.region(region_type).ok_or(FormatError::InvalidArchive("missing critical metadata region for volume reconstruction"));
+        let mut volume_header = VolumeHeader::parse(&region(1)?.bytes)?;
+        volume_header.volume_index = volume_index;
+        let volume_header_bytes = volume_header.to_bytes();
+        let crypto_header_bytes = &region(2)?.bytes;
+        let key_wrap_table = image.region(6).map(|table| table.bytes.as_slice());
+        let root_auth_footer = image.region(4).map(|footer| footer.bytes.as_slice());
+        let root_auth_footer_length = root_auth_footer.map(|footer| footer.len() as u32);
+        let block_records_start = template.block_records_start;
+        let block_records_length = checked_u64_mul(block_count, template.record_len, "reconstructed volume BlockRecords")?;
+        let manifest_footer_offset = checked_u64_add(block_records_start, block_records_length, "reconstructed ManifestFooter")?;
+        let root_auth_footer_offset =
+            root_auth_footer.map(|_| checked_u64_add(manifest_footer_offset, MANIFEST_FOOTER_LEN as u64, "reconstructed RootAuthFooter")).transpose()?;
+        let trailer_offset =
+            checked_u64_add(manifest_footer_offset, MANIFEST_FOOTER_LEN as u64 + root_auth_footer_length.unwrap_or(0) as u64, "reconstructed VolumeTrailer")?;
+        let cmra_offset = checked_u64_add(trailer_offset, VOLUME_TRAILER_LEN as u64, "reconstructed CMRA")?;
+
+        let index_root_extent = WriterObjectExtent {
+            first_block_index: self.manifest_footer.index_root_first_block,
+            data_block_count: self.manifest_footer.index_root_data_block_count,
+            parity_block_count: self.manifest_footer.index_root_parity_block_count,
+            encrypted_size: self.manifest_footer.index_root_encrypted_size,
+        };
+        let manifest_footer = build_manifest_footer(
+            &self.subkeys,
+            self.crypto_header.aead_algo,
+            volume_header.volume_format_rev,
+            volume_header.archive_uuid,
+            volume_header.session_id,
+            volume_index,
+            self.crypto_header.stripe_width,
+            &index_root_extent,
+            self.manifest_footer.index_root_decompressed_size as usize,
+        )?;
+        let closed_at_ns = VolumeTrailer::parse(&region(5)?.bytes)?.closed_at_ns;
+        let trailer = build_volume_trailer(VolumeTrailerBuildInput {
+            subkeys: &self.subkeys,
+            aead_algo: self.crypto_header.aead_algo,
+            volume_format_rev: volume_header.volume_format_rev,
+            archive_uuid: volume_header.archive_uuid,
+            session_id: volume_header.session_id,
+            volume_index,
+            block_count,
+            bytes_written: trailer_offset,
+            manifest_footer_offset,
+            closed_at_ns,
+            root_auth_footer: root_auth_footer_offset.zip(root_auth_footer_length),
+        })?;
+
+        let options = writer_options_from_crypto_header(&self.crypto_header, closed_at_ns);
+        let cmra_and_locators = build_cmra_and_locators(CmraBuildInput {
+            volume_format_rev: volume_header.volume_format_rev,
+            volume_header_bytes: &volume_header_bytes,
+            crypto_header: crypto_header_bytes,
+            block_count,
+            block_records_offset: block_records_start,
+            manifest_footer_offset,
+            manifest_footer: &manifest_footer,
+            root_auth_footer_offset,
+            root_auth_footer,
+            key_wrap_table,
+            trailer_offset,
+            trailer: &trailer,
+            cmra_offset,
+            options,
+            archive_uuid: volume_header.archive_uuid,
+            session_id: volume_header.session_id,
+            volume_index,
+        })?;
+
+        output.write_all(&volume_header_bytes)?;
+        output.write_all(crypto_header_bytes)?;
+        if let Some(table) = key_wrap_table {
+            output.write_all(table)?;
+        }
+        let block_provider = self.block_provider();
+        let patched_blocks = block_patches.iter().map(|patch| (patch.block_index, &patch.record_bytes)).collect::<BTreeMap<_, _>>();
+        let mut repaired_count = 0;
+        for slot in 0..block_count {
+            let block_index = checked_u64_add(
+                volume_index as u64,
+                checked_u64_mul(slot, lazy_source.stripe_width as u64, "reconstructed BlockRecord index")?,
+                "reconstructed BlockRecord index",
+            )?;
+            if let Some(record_bytes) = patched_blocks.get(&block_index) {
+                output.write_all(record_bytes)?;
+                repaired_count += 1;
+            } else if let Some(record) = block_provider.block(block_index)? {
+                output.write_all(&record.to_bytes())?;
+            } else {
+                return Err(FormatError::InvalidArchive("missing-volume BlockRecord exceeds available recovery data").into());
+            }
+        }
+        output.write_all(&manifest_footer)?;
+        if let Some(footer) = root_auth_footer {
+            output.write_all(footer)?;
+        }
+        output.write_all(&trailer)?;
+        for (_, _, bytes) in cmra_and_locators {
+            output.write_all(&bytes)?;
+        }
+        let output_length = output.stream_position()?;
+        Ok((output_length, repaired_count))
     }
 
     pub fn extract_all_to(&self, root: &std::path::Path, options: SafeExtractionOptions) -> Result<Vec<(String, Vec<MetadataDiagnostic>)>, FormatError> {

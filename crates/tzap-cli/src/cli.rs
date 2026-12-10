@@ -452,7 +452,7 @@ pub(crate) enum Command {
 
         #[arg(
             long = "write-repaired",
-            help = "After successful key-holding verification, write repaired copies for volumes that had recoverable block damage."
+            help = "After successful key-holding verification, write separate fixed copies for volumes with recoverable block or critical-metadata damage."
         )]
         write_repaired: bool,
 

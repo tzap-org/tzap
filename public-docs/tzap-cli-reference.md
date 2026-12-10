@@ -425,8 +425,11 @@ Useful flags:
   and reports `payload_semantics_deferred`. For other seekable archives, it
   verifies readable archive content with repair-on-demand parity reads, but skips
   RootAuth and recovery-margin checks
-- `--write-repaired`: write repaired sibling archive copies after successful
-  key-holding verification when recoverable BlockRecord damage was found
+- `--write-repaired`: write separate `.fixed` sibling copies for damaged or
+  reconstructible missing volumes after key-holding verification, candidate-set
+  reopen, full content verification, and requested RootAuth verification. If
+  complete repair is not possible, the command fails without fixed output. See
+  [repaired copies](tzap-operational-boundaries.md#verify-repaired-copies).
 - `--bootstrap`: bootstrap sidecar path
 - `--jobs`: worker count for reader CPU work; defaults to the logical CPU count
   reported by the operating system

@@ -314,6 +314,31 @@ pub fn corrupt_first_record_payload_crc_of_kind(volume: &mut [u8], kind: BlockKi
     panic!("no {kind:?} record found to corrupt");
 }
 
+pub fn corrupt_first_n_record_payloads_of_kind(volume: &mut [u8], kind: BlockKind, count: usize) {
+    let volume_header = VolumeHeader::parse(&volume[..VOLUME_HEADER_LEN]).unwrap();
+    let crypto_start = volume_header.crypto_header_offset as usize;
+    let crypto_end = crypto_start + volume_header.crypto_header_length as usize;
+    let crypto_header = CryptoHeader::parse(&volume[crypto_start..crypto_end], volume_header.crypto_header_length).unwrap();
+    let block_size = crypto_header.fixed.block_size as usize;
+    let record_len = block_size + BLOCK_RECORD_FRAMING_LEN;
+    let locator = CriticalRecoveryLocator::parse(&volume[volume.len() - 128..]).unwrap();
+    let trailer_offset = locator.volume_trailer_offset as usize;
+    let trailer = VolumeTrailer::parse(&volume[trailer_offset..trailer_offset + VOLUME_TRAILER_LEN]).unwrap();
+    let manifest_offset = trailer.manifest_footer_offset as usize;
+    let offsets = (crypto_end..manifest_offset)
+        .step_by(record_len)
+        .filter(|&offset| {
+            let record = BlockRecord::parse(&volume[offset..offset + record_len], block_size).unwrap();
+            record.kind == kind
+        })
+        .take(count)
+        .collect::<Vec<_>>();
+    assert_eq!(offsets.len(), count, "archive must contain at least {count} {kind:?} records");
+    for offset in offsets {
+        volume[offset + 16] ^= 0x55;
+    }
+}
+
 pub fn corrupt_first_record_magic_of_kind(volume: &mut [u8], kind: BlockKind) {
     let volume_header = VolumeHeader::parse(&volume[..VOLUME_HEADER_LEN]).unwrap();
     let crypto_start = volume_header.crypto_header_offset as usize;

@@ -12,7 +12,7 @@ use crate::format::{
     VOLUME_TRAILER_LEN,
 };
 use crate::metadata::{normalize_lookup_file_path, DirectoryHintShardEntry, ShardEntry};
-use crate::wire::{CriticalRecoveryLocator, VolumeHeader};
+use crate::wire::VolumeHeader;
 
 use super::*;
 
@@ -780,7 +780,7 @@ pub(crate) fn emit_writer_plan_suffix<O: ArchiveWriteSink>(
         state.bytes_written[volume_index] = checked_u64_add(state.bytes_written[volume_index], VOLUME_TRAILER_LEN as u64, "VolumeTrailer")?;
 
         let cmra_offset = state.bytes_written[volume_index];
-        let cmra = build_v45_cmra(CmraBuildInput {
+        let recovery = build_v45_cmra_and_locators(CmraBuildInput {
             volume_format_rev: plan.volume_format_rev,
             volume_header_bytes: &state.volume_headers[volume_index],
             crypto_header: &plan.crypto_header,
@@ -799,31 +799,15 @@ pub(crate) fn emit_writer_plan_suffix<O: ArchiveWriteSink>(
             session_id: plan.session_id,
             volume_index: volume_index_u32,
         })?;
-        sink.write_volume(volume_index, &cmra.bytes)?;
-        state.bytes_written[volume_index] = checked_u64_add(state.bytes_written[volume_index], cmra.bytes.len() as u64, "CMRA")?;
-        let locator_base = CriticalRecoveryLocator {
-            volume_format_rev: plan.volume_format_rev,
-            cmra_offset,
-            cmra_length: u32_len(cmra.bytes.len(), "CMRA")?,
-            volume_trailer_offset: trailer_offset,
-            body_bytes_before_cmra: cmra_offset,
-            archive_uuid_hint: plan.archive_uuid,
-            session_id_hint: plan.session_id,
-            volume_index_hint: volume_index_u32,
-            locator_sequence: 1,
-            cmra_shard_size: cmra.shard_size,
-            cmra_data_shard_count: cmra.data_shard_count,
-            cmra_parity_shard_count: cmra.parity_shard_count,
-            cmra_image_length: cmra.image_length,
-            cmra_image_sha256: cmra.image_sha256,
-            locator_crc32c: 0,
-        };
-        let mirror = locator_base.to_bytes();
-        sink.write_volume(volume_index, &mirror)?;
-        let final_locator = CriticalRecoveryLocator { locator_sequence: 0, ..locator_base }.to_bytes();
-        sink.write_volume(volume_index, &final_locator)?;
-        state.bytes_written[volume_index] =
-            checked_u64_add(state.bytes_written[volume_index], (CRITICAL_RECOVERY_LOCATOR_LEN * 2) as u64, "critical recovery locators")?;
+        sink.write_volume(volume_index, &recovery.cmra.bytes)?;
+        state.bytes_written[volume_index] = checked_u64_add(state.bytes_written[volume_index], recovery.cmra.bytes.len() as u64, "CMRA")?;
+        sink.write_volume(volume_index, &recovery.mirror_locator)?;
+        sink.write_volume(volume_index, &recovery.final_locator)?;
+        state.bytes_written[volume_index] = checked_u64_add(
+            state.bytes_written[volume_index],
+            (recovery.mirror_locator.len() + recovery.final_locator.len()) as u64,
+            "critical recovery locators",
+        )?;
 
         if volume_index == 0 {
             debug_assert_eq!(volume_zero_manifest, manifest_footer);

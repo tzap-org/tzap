@@ -6128,6 +6128,47 @@ fn repair_patches_restore_structurally_malformed_payload_block_slot() {
 }
 
 #[test]
+fn repair_plan_restores_truncated_locator_pair_and_reports_extended_length() {
+    let archive =
+        write_archive(&[RegularFile::new("locator-repair.txt", b"repair the missing terminal locators")], &master_key(), small_block_recovery_options())
+            .unwrap();
+    let locator = final_recovery_locator(&archive.bytes);
+    let mut truncated = archive.bytes.clone();
+    truncated.truncate(locator.cmra_offset as usize + locator.cmra_length as usize);
+
+    let opened = open_seekable_archive(truncated, &master_key()).unwrap();
+    opened.verify().unwrap();
+    let plan = opened.repair_plan().unwrap();
+    assert_eq!(plan.volume_indexes(), &[0]);
+
+    let mut fixed = std::io::Cursor::new(Vec::new());
+    let report = plan.write_repaired_volume(0, &mut fixed).unwrap();
+    assert_eq!(report.output_length, archive.bytes.len() as u64);
+    assert_eq!(fixed.into_inner(), archive.bytes);
+}
+
+#[test]
+fn repair_plan_restores_a_truncated_cmra_parity_row() {
+    let archive =
+        write_archive(&[RegularFile::new("cmra-repair.txt", b"recover a missing CMRA parity row")], &master_key(), small_block_recovery_options()).unwrap();
+    let locator = final_recovery_locator(&archive.bytes);
+    let cmra_offset = locator.cmra_offset as usize;
+    let cmra_header = CriticalMetadataRecoveryHeader::parse(&archive.bytes[cmra_offset..cmra_offset + CRITICAL_METADATA_RECOVERY_HEADER_LEN]).unwrap();
+    assert!(cmra_header.parity_shard_count > 0);
+    let row_len = CRITICAL_METADATA_RECOVERY_SHARD_HEADER_LEN + cmra_header.shard_size as usize;
+    let mut truncated = archive.bytes.clone();
+    truncated.truncate(cmra_offset + locator.cmra_length as usize - row_len);
+
+    let opened = open_seekable_archive(truncated, &master_key()).unwrap();
+    opened.verify().unwrap();
+    let plan = opened.repair_plan().unwrap();
+    let mut fixed = std::io::Cursor::new(Vec::new());
+    let report = plan.write_repaired_volume(0, &mut fixed).unwrap();
+    assert_eq!(report.output_length, archive.bytes.len() as u64);
+    assert_eq!(fixed.into_inner(), archive.bytes);
+}
+
+#[test]
 fn repairs_structurally_malformed_index_root_block_slot() {
     let archive = write_archive(&[RegularFile::new("structural-index-root.txt", b"metadata repair")], &master_key(), small_block_recovery_options()).unwrap();
     let index_root_slot = first_block_record_slot_with_kind(&archive.bytes, BlockKind::IndexRootData).unwrap();
