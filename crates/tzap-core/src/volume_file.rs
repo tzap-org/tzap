@@ -34,7 +34,11 @@ pub struct VolumeFileName {
 /// non-empty run of ASCII digits.
 pub fn parse_volume_file_name(file_name: &str) -> Option<VolumeFileName> {
     let stem = strip_case_insensitive_suffix(file_name, TZAP_EXTENSION_SUFFIX)?;
-    let (base, digits) = stem.rsplit_once(TZAP_VOLUME_MARKER)?;
+    let (base, suffix) = stem.split_at(stem.rfind('.')?);
+    let (marker, digits) = suffix.split_at_checked(TZAP_VOLUME_MARKER.len())?;
+    if !marker.eq_ignore_ascii_case(TZAP_VOLUME_MARKER) {
+        return None;
+    }
     if base.is_empty() || digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
@@ -82,22 +86,74 @@ pub fn volume_output_path(destination: &Path, zero_based_index: usize) -> PathBu
 ///
 /// Returns an error when the directory itself cannot be read.
 pub fn discover_sibling_volume_paths(parent: &Path, base: &str) -> io::Result<Vec<PathBuf>> {
-    let entries = std::fs::read_dir(parent)?;
-    let mut paths = Vec::new();
-    for entry in entries {
-        let Ok(entry) = entry else { continue };
-        let file_name = entry.file_name();
-        let Some(file_name) = file_name.to_str() else {
-            continue;
-        };
-        if let Some(candidate) = parse_volume_file_name(file_name) {
-            if candidate.base == base {
-                paths.push((candidate.volume_index, entry.path()));
-            }
-        }
+    Ok(collect_volume_paths(numbered_volume_candidates(parent)?, base))
+}
+
+/// Discovered siblings in volume-index order, with the selected entry when it
+/// was found on disk.
+pub struct DiscoveredVolumeSet {
+    paths: Vec<PathBuf>,
+    selected_index: Option<usize>,
+}
+
+impl DiscoveredVolumeSet {
+    /// Splits the ordered paths from the selected entry's index.
+    pub fn into_parts(self) -> (Vec<PathBuf>, Option<usize>) {
+        (self.paths, self.selected_index)
     }
-    paths.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
-    Ok(paths.into_iter().map(|(_, path)| path).collect())
+
+    pub fn is_empty(&self) -> bool {
+        self.paths.is_empty()
+    }
+
+    /// Places the selected entry first, establishing the discovery anchor.
+    pub fn into_anchored_paths(mut self) -> Vec<PathBuf> {
+        if let Some(index) = self.selected_index {
+            self.paths[..=index].rotate_right(1);
+        }
+        self.paths
+    }
+}
+
+/// Discovers the set for a selected numbered volume. If the spelling differs
+/// from the directory entry, a case-only match is accepted only when the
+/// selected path resolves and exactly one entry matches. Base names are
+/// compared exactly after resolving the selected filename.
+pub fn discover_numbered_volume_set(selected: &Path) -> io::Result<Option<DiscoveredVolumeSet>> {
+    let Some(name) = selected.file_name().and_then(|name| name.to_str()) else { return Ok(None) };
+    let Some(parsed) = parse_volume_file_name(name) else { return Ok(None) };
+    let parent = selected.parent().filter(|path| !path.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let candidates = numbered_volume_candidates(parent)?.collect::<Vec<_>>();
+    let exact = candidates.iter().position(|(_, path)| path.file_name().is_some_and(|candidate| candidate == name));
+    let selected_name = exact.or_else(|| {
+        if !selected.is_file() {
+            return None;
+        }
+        let mut aliases =
+            candidates.iter().enumerate().filter_map(|(index, (_, path))| path.file_name()?.to_str()?.eq_ignore_ascii_case(name).then_some(index));
+        let index = aliases.next()?;
+        aliases.next().is_none().then_some(index)
+    });
+    let base = selected_name.map_or(parsed.base, |index| candidates[index].0.base.clone());
+    let selected_path = selected_name.map(|index| candidates[index].1.clone());
+    let paths = collect_volume_paths(candidates, &base);
+    let selected_index = selected_path.and_then(|selected| paths.iter().position(|path| *path == selected));
+    Ok(Some(DiscoveredVolumeSet { paths, selected_index }))
+}
+
+fn numbered_volume_candidates(parent: &Path) -> io::Result<impl Iterator<Item = (VolumeFileName, PathBuf)>> {
+    let entries = std::fs::read_dir(parent)?;
+    Ok(entries.flatten().filter_map(|entry| {
+        let name = entry.file_name();
+        let parsed = parse_volume_file_name(name.to_str()?)?;
+        Some((parsed, entry.path()))
+    }))
+}
+
+fn collect_volume_paths(candidates: impl IntoIterator<Item = (VolumeFileName, PathBuf)>, base: &str) -> Vec<PathBuf> {
+    let mut paths: Vec<_> = candidates.into_iter().filter_map(|(candidate, path)| (candidate.base == base).then_some((candidate.volume_index, path))).collect();
+    paths.sort_unstable();
+    paths.into_iter().map(|(_, path)| path).collect()
 }
 
 fn strip_case_insensitive_suffix<'a>(value: &'a str, suffix: &str) -> Option<&'a str> {
@@ -177,6 +233,29 @@ mod tests {
         assert_eq!(names, ["backup.vol000.tzap", "backup.vol001.tzap"]);
 
         let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn resolves_case_aliases_without_combining_distinct_sets() {
+        let temp = tempfile::tempdir().unwrap();
+        let upper = temp.path().join("Sample.vol001.tzap");
+        let alias = temp.path().join("sample.VOL001.TZAP");
+        let sibling = temp.path().join("Sample.vol000.tzap");
+        fs::write(&upper, b"first archive").unwrap();
+        fs::write(&sibling, b"first archive").unwrap();
+
+        if alias.exists() {
+            let set = super::discover_numbered_volume_set(&alias).unwrap().unwrap();
+            assert_eq!(set.into_anchored_paths(), [upper, sibling]);
+        } else {
+            fs::write(&alias, b"second archive").unwrap();
+            let other_sibling = temp.path().join("sample.vol000.tzap");
+            fs::write(&other_sibling, b"second archive").unwrap();
+            let other = super::discover_numbered_volume_set(&alias).unwrap().unwrap();
+            assert_eq!(other.into_anchored_paths(), [alias, other_sibling]);
+            let original = super::discover_numbered_volume_set(&upper).unwrap().unwrap();
+            assert_eq!(original.into_anchored_paths(), [upper, sibling]);
+        }
     }
 
     #[test]

@@ -42,10 +42,11 @@ pub struct SalvageExtractionReport {
 impl SalvageExtractionReport {
     /// Whether a destination collision or output error blocked an entry.
     pub fn has_destination_failure(&self) -> bool {
-        self.extraction
-            .entry_outcomes
-            .iter()
-            .any(|entry| matches!(entry.format_error, Some(FormatError::UnsafeOverwrite | FormatError::FilesystemExtractionFailed(_))))
+        use crate::format::{ArchiveEntryDisposition, ArchiveEntryStage};
+        self.extraction.entry_outcomes.iter().any(|entry| {
+            entry.stage == ArchiveEntryStage::Destination
+                && matches!(entry.disposition, ArchiveEntryDisposition::Skipped | ArchiveEntryDisposition::FailedEntry)
+        })
     }
 }
 

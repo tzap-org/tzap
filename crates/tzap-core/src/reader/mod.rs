@@ -740,6 +740,27 @@ impl PayloadReadScratch {
     }
 }
 
+// Matching authenticated headers do not prove that the payload bytes agree.
+// Compare only on the duplicate path and bound the memory used by the probe.
+fn is_exact_volume_copy(existing: &dyn ArchiveReadAt, candidate: &dyn ArchiveReadAt, len: u64) -> bool {
+    if existing.len() != Ok(len) {
+        return false;
+    }
+    let mut left = [0u8; 16 * 1024];
+    let mut right = [0u8; 16 * 1024];
+    let mut offset = 0;
+    while offset < len {
+        let count = (len - offset).min(left.len() as u64) as usize;
+        let left = &mut left[..count];
+        let right = &mut right[..count];
+        if existing.read_exact_at(offset, left).is_err() || candidate.read_exact_at(offset, right).is_err() || left != right {
+            return false;
+        }
+        offset += count as u64;
+    }
+    true
+}
+
 pub(crate) struct SeekableVolumeSource {
     reader: Arc<dyn ArchiveReadAt>,
     volume_index: u32,
@@ -1520,7 +1541,6 @@ impl OpenedArchive {
                 }
                 Err(cause) => return Err(cause.into()),
             };
-            observed_archive_bytes = observed_archive_size([observed_archive_bytes, len])?;
             if mode == SeekableVolumeMode::Salvage
                 && !crate::recovery::salvage_eligibility(parsed.crypto_header.aead_algo, parsed.crypto_header.kdf_algo, crate::recovery::SalvageKeySupport::All)
                     .can_attempt()
@@ -1531,9 +1551,14 @@ impl OpenedArchive {
                 validate_bootstrap_single_volume_input(&parsed.volume_header, &parsed.crypto_header)?;
             }
             let volume_index = parsed.volume_header.volume_index as usize;
-            if lazy_volume_slots.get(volume_index).is_some_and(Option::is_some) {
+            if let Some(existing) = lazy_volume_slots.get(volume_index).and_then(Option::as_ref) {
+                if discovered && is_exact_volume_copy(existing.reader.as_ref(), parsed.reader.as_ref(), len) {
+                    report.rejected.push(RejectedVolume { input_index, cause: FormatError::InvalidArchive("duplicate copy of an authenticated volume") });
+                    continue;
+                }
                 return Err(FormatError::InvalidArchive("duplicate authenticated volume index").into());
             }
+            observed_archive_bytes = observed_archive_size([observed_archive_bytes, len])?;
 
             if let Some(first) = &first {
                 validate_volume_set_member_metadata(

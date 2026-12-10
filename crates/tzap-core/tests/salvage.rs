@@ -420,6 +420,62 @@ fn salvage_skips_a_foreign_autodiscovered_sibling_even_if_its_volume_index_match
     assert_files(destination.path(), &[("sample.txt", b"selected archive")]);
 }
 
+#[test]
+fn salvage_skips_exact_discovered_copies_but_rejects_conflicting_duplicates() {
+    use tzap_core::reader::{SeekableArchiveKey, SeekableVolumeInputs};
+
+    let master_key = key();
+    let archive = write_archive(
+        &[RegularFile::new("sample.txt", b"payload in a duplicated volume set")],
+        &master_key,
+        WriterOptions { stripe_width: 2, ..writer_options() },
+    )
+    .unwrap();
+    let readers = vec![archive.volumes[0].clone(), archive.volumes[0].clone(), archive.volumes[1].clone()];
+    let opened =
+        SalvageArchive::open_with_key(SeekableVolumeInputs::from_discovery(readers), SeekableArchiveKey::MasterKey(&master_key), ReaderOptions::default())
+            .unwrap();
+    let report = opened.volume_report();
+    assert_eq!(report.rejected[0].input_index, 1);
+    assert_eq!(report.rejected[0].cause, FormatError::InvalidArchive("duplicate copy of an authenticated volume"));
+    assert_eq!(report.accepted.len(), 2);
+    let destination = tempfile::tempdir().unwrap();
+    opened.extract_to(destination.path(), &[], restore_content()).unwrap();
+    assert_files(destination.path(), &[("sample.txt", b"payload in a duplicated volume set")]);
+
+    let mut divergent = archive.volumes[0].clone();
+    let (offset, _) = records(&divergent, 4096).into_iter().find(|(_, record)| record.kind == BlockKind::PayloadData).unwrap();
+    divergent[offset + 16] ^= 1;
+    let readers = vec![archive.volumes[0].clone(), divergent, archive.volumes[1].clone()];
+    let error =
+        SalvageArchive::open_with_key(SeekableVolumeInputs::from_discovery(readers), SeekableArchiveKey::MasterKey(&master_key), ReaderOptions::default())
+            .unwrap_err();
+    assert_eq!(error.cause.cause, FormatError::InvalidArchive("duplicate authenticated volume index"));
+}
+
+#[cfg(unix)]
+#[test]
+fn salvage_reports_destination_retry_for_a_conflicting_symlink() {
+    let archive = write_archive(&[RegularFile::new("nested/sample.txt", b"payload")], &key(), writer_options()).unwrap();
+    let opened = SalvageArchive::open(archive.volumes, &key(), ReaderOptions::default()).unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let blocked = workspace.path().join("blocked");
+    fs::create_dir(&blocked).unwrap();
+    let link = blocked.join("nested");
+    std::os::unix::fs::symlink(workspace.path().join("missing"), &link).unwrap();
+
+    let failed = opened.extract_to(&blocked, &[], restore_content()).unwrap();
+    assert_eq!(failed.extraction.operation_outcome, OperationOutcome::Failed);
+    assert!(failed.has_destination_failure());
+    assert!(fs::symlink_metadata(link).unwrap().file_type().is_symlink());
+
+    let clean = workspace.path().join("clean");
+    let recovered = opened.extract_to(&clean, &[], restore_content()).unwrap();
+    assert_eq!(recovered.extraction.operation_outcome, OperationOutcome::Complete);
+    assert!(!recovered.has_destination_failure());
+    assert_eq!(fs::read(clean.join("nested/sample.txt")).unwrap(), b"payload");
+}
+
 #[cfg(not(any(windows, target_os = "linux")))]
 #[test]
 fn salvage_keeps_restoring_after_a_member_is_refused_by_policy() {

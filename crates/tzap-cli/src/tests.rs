@@ -3967,9 +3967,9 @@ fn bare_relative_path_discovers_volume_siblings_in_current_directory() {
     }
     let _guard = Cleanup(vec![vol0.clone(), vol1.clone()]);
 
-    let discovered = discover_volume_siblings(Path::new(&vol0_name), &base).expect("discover");
-    let expected = vec![Path::new(".").join(&vol0_name).to_string_lossy().into_owned(), Path::new(".").join(&vol1_name).to_string_lossy().into_owned()];
-    assert_eq!(discovered, expected);
+    let selection = resolve_archive_input_paths(&vol0_name, &[], true).expect("discover");
+    assert!(selection.autodiscovered);
+    assert_eq!(selection.paths, [vol0_name, Path::new(".").join(&vol1_name).to_string_lossy().into_owned()]);
 }
 
 #[test]

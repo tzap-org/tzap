@@ -157,24 +157,16 @@ pub(crate) fn resolve_archive_input_paths(primary: &str, additional: &[String], 
         return Ok(ArchiveInputSelection { paths, autodiscovered: false });
     }
 
-    let Some(file_name) = Path::new(primary).file_name().and_then(|name| name.to_str()) else {
-        return Ok(ArchiveInputSelection { paths, autodiscovered: false });
+    let selected = Path::new(primary);
+    let discovered = match volume_file::discover_numbered_volume_set(selected) {
+        Ok(discovered) => discovered,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error).with_context(|| format!("failed to inspect sibling volumes of {primary}")),
     };
-    let Some(pattern) = volume_file::parse_volume_file_name(file_name) else {
-        return Ok(ArchiveInputSelection { paths, autodiscovered: false });
-    };
-    let mut discovered = discover_volume_siblings(Path::new(primary), &pattern.base)?;
-    let primary_index = discovered
-        .iter()
-        .enumerate()
-        .filter_map(|(index, path)| Some((index, Path::new(path).file_name()?.to_str()?)))
-        .filter(|(_, name)| name.eq_ignore_ascii_case(file_name))
-        .max_by_key(|(_, name)| *name == file_name)
-        .map(|(index, _)| index);
-    if let Some(index) = primary_index {
-        discovered.remove(index);
+    if let Some(discovered) = discovered {
+        let (siblings, selected_index) = discovered.into_parts();
+        paths.extend(siblings.into_iter().enumerate().filter(|(index, _)| Some(*index) != selected_index).map(|(_, path)| path.to_string_lossy().into_owned()));
     }
-    paths.extend(discovered);
     Ok(ArchiveInputSelection { autodiscovered: paths.len() > 1, paths })
 }
 
@@ -271,26 +263,6 @@ pub(crate) fn fixed_archive_volume_output_path(input: &str, stripe_width: u32, v
         fixed_name
     };
     Ok(path.with_file_name(fixed_name))
-}
-
-pub(crate) fn discover_volume_siblings(primary: &Path, base: &str) -> Result<Vec<String>> {
-    // A bare relative file name (`archive.vol000.tzap`, no directory
-    // component) has `parent() == Some("")`, not `None` -- `unwrap_or_else`
-    // only substitutes on `None`, so the empty path used to reach
-    // `read_dir` unchanged. `read_dir("")` fails with `NotFound`, which the
-    // match below treats as "no siblings" instead of an error, so the most
-    // common way to invoke this CLI (from inside the archive's own
-    // directory, no `./` prefix) silently discovered zero sibling volumes
-    // and every multi-volume archive looked corrupt. Matches the same
-    // empty-parent normalization `volume_output_path` already applies on
-    // the write side.
-    let parent = primary.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-    let discovered = match volume_file::discover_sibling_volume_paths(parent, base) {
-        Ok(paths) => paths,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(err) => return Err(err).with_context(|| format!("failed to inspect archive directory {}", parent.display())),
-    };
-    Ok(discovered.into_iter().map(|path| path.to_string_lossy().into_owned()).collect())
 }
 
 pub(crate) fn reject_multi_volume_bootstrap(volume_count: usize, bootstrap: Option<&str>) -> Result<()> {
