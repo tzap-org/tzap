@@ -7,6 +7,7 @@ use anyhow::{Context, Result};
 use serde_json::json;
 use tzap_core::format::{FormatError, KdfAlgo, FORMAT_VERSION, READER_MAX_SUPPORTED_VOLUME_FORMAT_REV};
 use tzap_core::reader::{ArchiveEntry, ArchiveIndexEntry};
+use tzap_core::recovery::{classify_recovery_error, RecoveryErrorKind};
 use tzap_core::{ArchiveWriteError, ExtractError, MetadataDiagnostic, MetadataVerificationReport, RestorePolicy, TarEntryKind, WriterTimings};
 
 use crate::commands::UsageError;
@@ -284,6 +285,16 @@ pub(crate) fn archive_entry_kind_label(kind: TarEntryKind) -> &'static str {
 }
 
 pub(crate) fn emit_verify_json_error(archives: &[String], volume_count: Option<u64>, file_count: Option<u64>, err: &anyhow::Error) -> Result<()> {
+    emit_verify_json_error_with_hint(archives, volume_count, file_count, err, None)
+}
+
+pub(crate) fn emit_verify_json_error_with_hint(
+    archives: &[String],
+    volume_count: Option<u64>,
+    file_count: Option<u64>,
+    err: &anyhow::Error,
+    salvage_hint: Option<&str>,
+) -> Result<()> {
     let diagnostic = classify_error(err);
     if diagnostic.label == "unsupported-revision" {
         let payload = json!({
@@ -303,6 +314,9 @@ pub(crate) fn emit_verify_json_error(archives: &[String], volume_count: Option<u
             "message": err.to_string(),
         },
     });
+    if let Some(hint) = salvage_hint {
+        payload["error"]["salvage_hint"] = json!(hint);
+    }
     if let Some(volume_count) = volume_count {
         payload["volume_count"] = json!(volume_count);
     }
@@ -444,6 +458,15 @@ pub(crate) fn classify_io_error(err: &io::Error) -> Diagnostic {
 }
 
 pub(crate) fn classify_format_error(err: &FormatError) -> Diagnostic {
+    let auth_action = match classify_recovery_error(err) {
+        RecoveryErrorKind::HeaderAuthentication => Some("confirm the archive key source (passphrase/raw key/recipient key)"),
+        RecoveryErrorKind::PasswordRequired => Some("use --password or --password-stdin"),
+        RecoveryErrorKind::RecipientKeyRequired => Some("use --recipient-key"),
+        _ => None,
+    };
+    if let Some(action) = auth_action {
+        return Diagnostic { label: "wrong-key", exit_code: EXIT_WRONG_KEY, action };
+    }
     match err {
         FormatError::UnsupportedFormatVersion(_)
         | FormatError::UnsupportedVolumeFormatRevision { .. }
@@ -481,11 +504,7 @@ pub(crate) fn classify_format_error(err: &FormatError) -> Diagnostic {
             exit_code: EXIT_GENERIC,
             action: "use tzap list to check the available paths",
         },
-        FormatError::HmacMismatch {
-            structure: "CryptoHeader",
-        }
-        | FormatError::KeyMaterialMismatch
-        | FormatError::InvalidRawMasterKeyLength => Diagnostic {
+        FormatError::KeyMaterialMismatch | FormatError::InvalidRawMasterKeyLength => Diagnostic {
             label: "wrong-key",
             exit_code: EXIT_WRONG_KEY,
             action: "confirm the archive key source (passphrase/raw key/recipient key)",
@@ -495,9 +514,8 @@ pub(crate) fn classify_format_error(err: &FormatError) -> Diagnostic {
             exit_code: EXIT_WRONG_KEY,
             action: match archive_kdf {
                 KdfAlgo::Raw => "raw-key archives require --keyfile",
-                KdfAlgo::Argon2id => "use --password or --password-stdin",
-                KdfAlgo::RecipientWrap => "use --recipient-key",
                 KdfAlgo::None => "unencrypted archives do not use passphrase input",
+                _ => "confirm the archive key source (passphrase/raw key/recipient key)",
             },
         },
         FormatError::IntegrityDigestMismatch { .. } => Diagnostic {

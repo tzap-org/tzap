@@ -17,6 +17,7 @@ pub mod non_seekable_reader;
 pub mod padding;
 pub mod portable_capture;
 pub mod reader;
+pub mod recovery;
 pub mod root_auth;
 pub mod tar_model;
 pub mod volume_file;

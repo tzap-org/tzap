@@ -664,14 +664,14 @@ fn read_seekable_volume_header(reader: &dyn ArchiveReadAt) -> Result<VolumeHeade
     VolumeHeader::parse(&volume_header_bytes)
 }
 
-pub(super) fn discovery_header_hint(reader: &dyn ArchiveReadAt) -> Option<VolumeHeader> {
+pub(crate) fn discovery_header_hint(reader: &dyn ArchiveReadAt) -> Option<VolumeHeader> {
     read_seekable_volume_header(reader).ok().or_else(|| {
         let image = read_terminal_image_hint(reader, reader.len().ok()?)?;
         VolumeHeader::parse(&image.region(1)?.bytes).ok()
     })
 }
 
-fn read_at_open_headers(reader: &dyn ArchiveReadAt) -> Result<(VolumeHeader, Vec<u8>), FormatError> {
+pub(crate) fn read_at_open_headers(reader: &dyn ArchiveReadAt) -> Result<(VolumeHeader, Vec<u8>), FormatError> {
     let volume_header = read_seekable_volume_header(reader)?;
     parse_volume_format_dispatch(&volume_header)?;
     let crypto_start = volume_header.crypto_header_offset as u64;
@@ -1311,7 +1311,7 @@ pub fn validate_volume_set_member_metadata(
     Ok(())
 }
 
-pub(super) fn validate_volume_set_identity(first_volume_header: &VolumeHeader, candidate_volume_header: &VolumeHeader) -> Result<(), FormatError> {
+pub(crate) fn validate_volume_set_identity(first_volume_header: &VolumeHeader, candidate_volume_header: &VolumeHeader) -> Result<(), FormatError> {
     if candidate_volume_header.format_version != first_volume_header.format_version
         || candidate_volume_header.volume_format_rev != first_volume_header.volume_format_rev
     {

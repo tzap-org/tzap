@@ -7,6 +7,7 @@ use std::path::Path;
 use anyhow::{anyhow, bail, Context, Result};
 use tzap_core::format::{FormatError, OperationOutcome};
 use tzap_core::reader::ArchiveIndexEntry;
+use tzap_core::recovery::{classify_recovery_error, open_salvage_volume_files, RecoveryErrorKind};
 use tzap_core::{
     extract_non_seekable_stream_to_dir, extract_non_seekable_stream_to_dir_with_bootstrap_sidecar,
     extract_non_seekable_stream_to_dir_with_recipient_wrap_resolver, extract_non_seekable_stream_to_dir_with_recipient_wrap_resolver_and_bootstrap_sidecar,
@@ -173,9 +174,12 @@ fn run_salvage(quiet: bool, args: ExtractArgs, options: SafeExtractionOptions) -
     }
     let reader_options = reader_options(resolve_jobs(jobs)?);
     let selection = resolve_archive_input_paths(&archive, &volumes, true)?;
-    let files = open_archive_volume_files(&selection, true, |path, error| {
-        eprintln!("warning: salvage skipped volume {path}: {error}");
-    })?;
+    let files = open_salvage_volume_files(&selection.paths, selection.autodiscovered, |path, error| {
+        eprintln!("warning: salvage skipped volume {}: {error}", path.display());
+    })?
+    .into_iter()
+    .map(|(path, file)| ArchiveVolumeFile { path: path.clone(), file: Arc::new(file) })
+    .collect::<Vec<_>>();
     let readers = seekable_volume_inputs(&files, selection.autodiscovered);
     let mut stats = RecipientWrapOpenStats::default();
     let credentials = load_archive_open_credentials(keyfile.as_deref(), recipient_key.as_deref(), password_stdin, password, insecure_zero_key)?;
@@ -194,6 +198,8 @@ fn run_salvage(quiet: bool, args: ExtractArgs, options: SafeExtractionOptions) -
         emit_salvage_volume_report(&files, &error.volumes);
         if recipient_key.is_some() && error.cause.stage == SeekableOpenStage::VolumeSet {
             recipient_wrap_open_error(error.cause.cause, &stats)
+        } else if classify_recovery_error(&error.cause) == RecoveryErrorKind::HeaderAuthentication {
+            anyhow::Error::from(error.cause).context("check the archive key; a volume header may also be damaged")
         } else {
             error.cause.into()
         }

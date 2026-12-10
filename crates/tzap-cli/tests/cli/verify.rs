@@ -877,6 +877,15 @@ fn cli_verify_does_not_publish_unrecoverable_damage_and_salvage_stays_available(
         .failure();
     assert!(!fixed.exists());
 
+    let verify_json = Command::cargo_bin("tzap")
+        .unwrap()
+        .args(["verify", "--json", "--keyfile", keyfile.to_str().unwrap(), archive.to_str().unwrap()])
+        .assert()
+        .failure()
+        .get_output()
+        .stdout
+        .clone();
+    let original_error = &serde_json::from_slice::<Value>(&verify_json).unwrap()["error"];
     let json_output = Command::cargo_bin("tzap")
         .unwrap()
         .args(["verify", "--json", "--keyfile", keyfile.to_str().unwrap(), "--write-repaired", archive.to_str().unwrap()])
@@ -888,6 +897,8 @@ fn cli_verify_does_not_publish_unrecoverable_damage_and_salvage_stays_available(
     let value: Value = serde_json::from_slice(&json_output).unwrap();
     assert_eq!(value.get("ok").and_then(Value::as_bool), Some(false));
     assert_eq!(value.get("error").and_then(|error| error.get("label")).and_then(Value::as_str), Some("missing-volume"));
+    assert_eq!(value["error"]["message"], original_error["message"]);
+    assert!(value["error"]["salvage_hint"].as_str().unwrap().contains("tzap extract --salvage"));
     assert!(!fixed.exists());
 
     Command::cargo_bin("tzap")
@@ -897,6 +908,55 @@ fn cli_verify_does_not_publish_unrecoverable_damage_and_salvage_stays_available(
         .code(4);
     assert_eq!(fs::read(output.join("good.txt")).unwrap(), b"intact file remains salvageable\n");
     assert!(!output.join("damaged.bin").exists());
+}
+
+#[test]
+fn cli_verify_requires_raw_key_without_suggesting_salvage() {
+    let temp = tempdir().unwrap();
+    let source = temp.path().join("payload.txt");
+    let archive = temp.path().join("raw.tzap");
+    let keyfile = temp.path().join("key.hex");
+    fs::write(&source, b"raw-key fixture").unwrap();
+    fs::write(&keyfile, KEY_HEX).unwrap();
+    Command::cargo_bin("tzap").unwrap().arg("create").arg("--keyfile").arg(keyfile).arg("-o").arg(&archive).arg(source).assert().success();
+
+    let result = Command::cargo_bin("tzap")
+        .unwrap()
+        .args(["verify", "--json", "--write-repaired", "--password-stdin"])
+        .arg(archive)
+        .write_stdin("fixture passphrase\n")
+        .assert()
+        .failure();
+    let value: Value = serde_json::from_slice(&result.get_output().stdout).unwrap();
+    assert_eq!(value["error"]["label"], "wrong-key");
+    assert!(value["error"]["action"].as_str().unwrap().contains("--keyfile"));
+    assert!(value["error"].get("salvage_hint").is_none());
+}
+
+#[test]
+fn cli_verify_does_not_suggest_salvage_for_damaged_plaintext_volume_set() {
+    let temp = tempdir().unwrap();
+    let source = temp.path().join("payload.txt");
+    let archive = temp.path().join("plain.tzap");
+    fs::write(&source, b"plaintext fixture").unwrap();
+    Command::cargo_bin("tzap")
+        .unwrap()
+        .args(["create", "--no-encryption", "--volumes", "3", "--volume-loss-tolerance", "1", "-o"])
+        .arg(archive)
+        .arg(source)
+        .assert()
+        .success();
+
+    for name in ["plain.vol000.tzap", "plain.vol001.tzap"] {
+        let volume = temp.path().join(name);
+        fs::OpenOptions::new().write(true).open(volume).unwrap().set_len(tzap_core::format::VOLUME_HEADER_LEN as u64).unwrap();
+    }
+
+    let result =
+        Command::cargo_bin("tzap").unwrap().args(["verify", "--json", "--write-repaired"]).arg(temp.path().join("plain.vol000.tzap")).assert().failure();
+    let value: Value = serde_json::from_slice(&result.get_output().stdout).unwrap();
+    assert_eq!(value["error"]["label"], "missing-volume");
+    assert!(value["error"].get("salvage_hint").is_none());
 }
 
 #[test]

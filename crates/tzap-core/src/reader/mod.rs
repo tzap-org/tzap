@@ -1474,6 +1474,7 @@ impl OpenedArchive {
         let mut first_manifest_footer_error: Option<FormatError> = None;
         let mut lazy_volume_slots: Vec<Option<SeekableVolumeSource>> = Vec::new();
         let mut rejected_primary: Option<(VolumeHeader, FormatError)> = None;
+        let mut sibling_key_failure = None;
 
         for (input_index, reader) in readers.into_iter().enumerate() {
             let reader = Arc::new(reader) as Arc<dyn ArchiveReadAt>;
@@ -1493,13 +1494,31 @@ impl OpenedArchive {
                         // authorizing the primary as part of the volume set.
                         let header = discovery_header_hint(reader.as_ref()).ok_or(FormatError::UnidentifiedDiscoveryPrimary)?;
                         rejected_primary = Some((header, cause));
+                    } else if mode == SeekableVolumeMode::Salvage
+                        && sibling_key_failure.is_none()
+                        && matches!(
+                            crate::recovery::classify_recovery_error(&cause),
+                            crate::recovery::RecoveryErrorKind::PasswordRequired
+                                | crate::recovery::RecoveryErrorKind::RecipientKeyRequired
+                                | crate::recovery::RecoveryErrorKind::HeaderAuthentication
+                        )
+                        && rejected_primary.as_ref().is_some_and(|(primary, _)| {
+                            discovery_header_hint(reader.as_ref()).is_some_and(|header| validate_volume_set_identity(primary, &header).is_ok())
+                        })
+                    {
+                        // A matching sibling can identify a credential failure
+                        // even when the selected volume could not read its crypto header.
+                        sibling_key_failure = Some(cause);
                     }
                     continue;
                 }
                 Err(cause) => return Err(cause.into()),
             };
             observed_archive_bytes = observed_archive_size([observed_archive_bytes, len])?;
-            if mode == SeekableVolumeMode::Salvage && !parsed.crypto_header.aead_algo.is_encrypted() {
+            if mode == SeekableVolumeMode::Salvage
+                && !crate::recovery::salvage_eligibility(parsed.crypto_header.aead_algo, parsed.crypto_header.kdf_algo, crate::recovery::SalvageKeySupport::All)
+                    .can_attempt()
+            {
                 return Err(FormatError::ReaderUnsupported("salvage requires an encrypted archive").into());
             }
             if bootstrap_sidecar.is_some() {
@@ -1581,7 +1600,10 @@ impl OpenedArchive {
         }
 
         let first = first.ok_or_else(|| {
-            rejected_primary.map(|(_, cause)| cause).or_else(|| report.open_failure()).unwrap_or(FormatError::InvalidArchive("no volumes supplied"))
+            sibling_key_failure
+                .or_else(|| rejected_primary.map(|(_, cause)| cause))
+                .or_else(|| report.open_failure())
+                .unwrap_or(FormatError::InvalidArchive("no volumes supplied"))
         })?;
         report.volume_loss_tolerance = first.crypto_header.volume_loss_tolerance;
         report.missing_volume_indexes = lazy_volume_slots.iter().enumerate().filter_map(|(index, source)| source.is_none().then_some(index as u32)).collect();

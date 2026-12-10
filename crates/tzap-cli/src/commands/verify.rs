@@ -1,4 +1,5 @@
 use super::*;
+use crate::formatters::emit_verify_json_error_with_hint;
 
 use std::io::{self};
 
@@ -6,6 +7,7 @@ use anyhow::{anyhow, Context, Result};
 use serde_json::json;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 use tzap_core::format::{FormatError, FORMAT_VERSION, VOLUME_FORMAT_REV_45};
+use tzap_core::recovery::{classify_recovery_error, inspect_salvage_volume_set, RecoveryErrorKind, SalvageKeySupport};
 use tzap_core::{
     public_no_key_verify_readers_with_options, verify_non_seekable_stream_with_bootstrap_sidecar, verify_non_seekable_stream_with_options,
     verify_non_seekable_stream_with_recipient_wrap_resolver_and_bootstrap_sidecar, verify_non_seekable_stream_with_recipient_wrap_resolver_options,
@@ -259,6 +261,29 @@ pub(crate) fn run_verify(quiet: bool, args: VerifyArgs) -> Result<()> {
         }
     };
     let archive_paths = selection.paths.clone();
+    let report_repair_failure = |err: &anyhow::Error, archive_paths: &[String], volume_count, file_count| -> Result<()> {
+        if !write_repaired {
+            if json {
+                emit_verify_json_error(archive_paths, volume_count, file_count, err)?;
+            }
+            return Ok(());
+        }
+        let kind = classify_recovery_error(err.as_ref());
+        let salvage_hint = kind
+            .offers_salvage(|| inspect_salvage_volume_set(selection.paths.iter().map(|path| std::fs::File::open(path).ok()), SalvageKeySupport::All))
+            .then_some("use tzap extract --salvage to attempt recovery of readable files");
+        if json {
+            emit_verify_json_error_with_hint(archive_paths, volume_count, file_count, err, salvage_hint)?;
+        } else {
+            if kind == RecoveryErrorKind::HeaderAuthentication {
+                eprintln!("check the archive key; a volume header may also be damaged");
+            }
+            if let Some(hint) = salvage_hint {
+                eprintln!("{hint}");
+            }
+        }
+        Ok(())
+    };
     let credentials = match load_archive_open_credentials(keyfile.as_deref(), recipient_key.as_deref(), password_stdin, password, insecure_zero_key) {
         Ok(credentials) => credentials,
         Err(err) => {
@@ -273,9 +298,7 @@ pub(crate) fn run_verify(quiet: bool, args: VerifyArgs) -> Result<()> {
     let opened_selection = match opened_selection_result.with_context(|| format!("failed to open archive {first}")) {
         Ok(opened) => opened,
         Err(err) => {
-            if json {
-                emit_verify_json_error(&archive_paths, None, None, &err)?;
-            }
+            report_repair_failure(&err, &archive_paths, None, None)?;
             return Err(err);
         }
     };
@@ -341,9 +364,7 @@ pub(crate) fn run_verify(quiet: bool, args: VerifyArgs) -> Result<()> {
                 match repair_result {
                     Ok(outputs) => outputs,
                     Err(err) => {
-                        if json {
-                            emit_verify_json_error(&archive_paths, Some(volume_count as u64), Some(file_count), &err)?;
-                        }
+                        report_repair_failure(&err, &archive_paths, Some(volume_count as u64), Some(file_count))?;
                         return Err(err);
                     }
                 }
@@ -440,9 +461,7 @@ pub(crate) fn run_verify(quiet: bool, args: VerifyArgs) -> Result<()> {
             Ok(())
         }
         Err(err) => {
-            if json {
-                emit_verify_json_error(&archive_paths, Some(volume_count as u64), Some(file_count), &err)?;
-            }
+            report_repair_failure(&err, &archive_paths, Some(volume_count as u64), Some(file_count))?;
             Err(err)
         }
     }

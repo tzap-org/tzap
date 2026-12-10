@@ -366,26 +366,17 @@ pub(crate) fn read_optional_bootstrap_sidecar(path: Option<&str>) -> Result<Opti
     path.map(|path| fs::read(path).with_context(|| format!("failed to read bootstrap sidecar {path}"))).transpose()
 }
 
-pub(crate) fn open_archive_volume_files(
-    selection: &ArchiveInputSelection,
-    skip_unusable_explicit_inputs: bool,
-    mut report_rejected: impl FnMut(&str, &io::Error),
-) -> Result<Vec<ArchiveVolumeFile>> {
+fn open_archive_volume_files(selection: &ArchiveInputSelection) -> Result<Vec<ArchiveVolumeFile>> {
     let mut files = Vec::with_capacity(selection.paths.len());
-    let mut first_error = None;
     for (index, path) in selection.paths.iter().enumerate() {
-        let can_skip = if selection.autodiscovered { index != 0 } else { skip_unusable_explicit_inputs };
         match File::open(path) {
             Ok(file) => files.push(ArchiveVolumeFile { path: path.clone(), file: Arc::new(file) }),
-            Err(error) if can_skip => {
-                report_rejected(path, &error);
-                first_error.get_or_insert_with(|| anyhow!(error).context(format!("failed to read archive {path}")));
-            }
+            Err(_) if selection.autodiscovered && index != 0 => {}
             Err(error) => return Err(error).with_context(|| format!("failed to read archive {path}")),
         }
     }
     if files.is_empty() {
-        return Err(first_error.unwrap_or_else(|| anyhow!("at least one archive volume is required")));
+        return Err(anyhow!("at least one archive volume is required"));
     }
     Ok(files)
 }
@@ -408,7 +399,7 @@ pub(crate) fn open_archive_selection(
     if matches!(credentials, ArchiveOpenCredentials::Recipient(_)) && bootstrap.is_some() {
         return Err(anyhow!(FormatError::ReaderUnsupported("--recipient-key is not currently supported with --bootstrap",)));
     }
-    let files = open_archive_volume_files(selection, false, |_, _| {})?;
+    let files = open_archive_volume_files(selection)?;
     let readers = seekable_volume_inputs(&files, selection.autodiscovered);
     let (opened, report) = match credentials {
         ArchiveOpenCredentials::Key(key) => {
