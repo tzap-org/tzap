@@ -184,6 +184,69 @@ fn cli_extract_and_salvage_skip_hardlink_when_the_canonical_destination_is_refus
 
 #[cfg(unix)]
 #[test]
+fn cli_salvage_does_not_publish_hardlink_when_its_payload_target_is_unrecoverable() {
+    use tzap_core::open_seekable_archive;
+    use tzap_core::tar_model::TarEntryKind;
+
+    let temp = tempdir().unwrap();
+    let source = temp.path().join("src");
+    let archive = temp.path().join("links.tzap");
+    let key = temp.path().join("key");
+    let dest = temp.path().join("out");
+    fs::create_dir(&source).unwrap();
+    fs::write(&key, [0x5a; 32]).unwrap();
+    let mut state = 0x9e37_79b9u32;
+    let payload = (0..96 * 1024)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            (state >> 24) as u8
+        })
+        .collect::<Vec<_>>();
+    fs::write(source.join("original.bin"), &payload).unwrap();
+    fs::hard_link(source.join("original.bin"), source.join("alias.bin")).unwrap();
+    Command::cargo_bin("tzap")
+        .unwrap()
+        .args(["create", "--keyfile"])
+        .arg(&key)
+        .args(["--bit-rot-buffer-pct", "1", "-o"])
+        .arg(&archive)
+        .arg(&source)
+        .assert()
+        .success();
+
+    let master_key = MasterKey::from_raw_key(&[0x5a; 32]).unwrap();
+    let opened = open_seekable_archive(fs::File::open(&archive).unwrap(), &master_key).unwrap();
+    let entries = opened.list_index_entries().unwrap();
+    let alias = entries.iter().find(|entry| entry.kind == TarEntryKind::Hardlink).unwrap();
+    let alias_path = alias.path.clone();
+    let target_path = alias.link_target.as_deref().unwrap();
+    assert_eq!(fs::read(source.join("alias.bin")).unwrap(), payload);
+
+    let mut archive_bytes = fs::read(&archive).unwrap();
+    corrupt_first_n_record_payloads_of_kind(&mut archive_bytes, BlockKind::PayloadData, 2);
+    fs::write(&archive, archive_bytes).unwrap();
+
+    Command::cargo_bin("tzap")
+        .unwrap()
+        .args(["extract", "--salvage", "--restore", "content", "--keyfile"])
+        .arg(&key)
+        .arg("-C")
+        .arg(&dest)
+        .arg(&archive)
+        .arg(&alias_path)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("FEC repair has too few available shards"))
+        .stderr(predicate::str::contains("skipped src/original.bin during decode-entry"))
+        .stderr(predicate::str::contains("skipped src/alias.bin during decode-entry"));
+    assert!(!dest.join(target_path).exists());
+    assert!(!dest.join(alias_path).exists());
+}
+
+#[cfg(unix)]
+#[test]
 fn cli_salvage_reports_a_policy_skipped_symlink_without_counting_it_as_restored() {
     let temp = tempdir().unwrap();
     let link = temp.path().join("link");

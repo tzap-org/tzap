@@ -7,7 +7,8 @@ use tzap_core::format::{
 use tzap_core::wire::{BlockRecord, CriticalRecoveryLocator, VolumeHeader, VolumeTrailer};
 use tzap_core::writer::{write_archive, write_archive_unencrypted, write_archive_with_dictionary, RegularFile, WriterOptions};
 use tzap_core::{
-    open_seekable_archive_volumes, MasterKey, ReaderOptions, RestorePolicy, SafeExtractionOptions, SalvageArchive, SalvageError, SeekableOpenStage,
+    open_seekable_archive, open_seekable_archive_volumes, write_archive_with_root_auth, MasterKey, ReaderOptions, RestorePolicy, RootAuthWriterConfig,
+    SafeExtractionOptions, SalvageArchive, SalvageError, SeekableOpenStage,
 };
 
 fn key() -> MasterKey {
@@ -122,7 +123,8 @@ fn salvage_reconstructs_index_root_from_parity_on_surviving_volume() {
     // on consecutive volumes. Losing two nonconsecutive volumes erases the
     // primary index root while keeping at least one shard for each object.
     let lost = [index_root_data_volume, (index_root_data_volume + 2) % archive.volumes.len()];
-    let survivors = archive.volumes.into_iter().enumerate().filter_map(|(index, bytes)| (!lost.contains(&index)).then_some(bytes)).collect();
+    let mut survivors = archive.volumes.into_iter().enumerate().filter_map(|(index, bytes)| (!lost.contains(&index)).then_some(bytes)).collect::<Vec<_>>();
+    survivors.reverse();
     let salvage = SalvageArchive::open(survivors, &key(), ReaderOptions::default()).unwrap();
     assert!(salvage.volume_report().exceeds_tolerance());
     let dest = tempfile::tempdir().unwrap();
@@ -179,6 +181,146 @@ fn salvage_recovers_headers_index_and_dictionary_before_releasing_files() {
         }
         assert!(!dest.exists());
     }
+}
+
+#[test]
+fn salvage_repairs_payload_rot_within_budget_and_keeps_independent_files_when_over_budget() {
+    let damaged = noise(96 * 1024, 81);
+    let healthy = b"independent file survives payload damage";
+    let archive = write_archive(
+        &[RegularFile::new("damaged.bin", &damaged), RegularFile::new("healthy.txt", healthy)],
+        &key(),
+        WriterOptions { bit_rot_buffer_pct: 5, ..writer_options() },
+    )
+    .unwrap();
+    let payload_slots =
+        records(&archive.bytes, 4096).into_iter().filter_map(|(offset, record)| (record.kind == BlockKind::PayloadData).then_some(offset)).collect::<Vec<_>>();
+    assert!(payload_slots.len() >= 2, "fixture must contain multiple payload data blocks");
+
+    let mut one_erasure = archive.bytes.clone();
+    one_erasure[payload_slots[0] + 16] ^= 0x55;
+    let salvage = SalvageArchive::open(vec![one_erasure], &key(), ReaderOptions::default()).unwrap();
+    let recovered_dest = tempfile::tempdir().unwrap();
+    let recovered = salvage.extract_to(recovered_dest.path(), &[], restore_content()).unwrap();
+    assert_eq!(recovered.extraction.operation_outcome, OperationOutcome::Complete);
+    assert_eq!(recovered.restored_requested_entries, 2);
+    assert_files(recovered_dest.path(), &[("damaged.bin", &damaged), ("healthy.txt", healthy)]);
+
+    let mut over_budget = archive.bytes;
+    for offset in &payload_slots[..2] {
+        over_budget[*offset + 16] ^= 0x55;
+    }
+    let salvage = SalvageArchive::open(vec![over_budget], &key(), ReaderOptions::default()).unwrap();
+    let partial_dest = tempfile::tempdir().unwrap();
+    let partial = salvage.extract_to(partial_dest.path(), &[], restore_content()).unwrap();
+    assert_eq!(partial.extraction.operation_outcome, OperationOutcome::Partial);
+    assert_eq!(partial.restored_requested_entries, 1);
+    assert_eq!(partial.extraction.entry_outcomes.len(), 1);
+    assert_eq!(partial.extraction.entry_outcomes[0].archive_path, "damaged.bin");
+    assert_eq!(partial.extraction.entry_outcomes[0].format_error, Some(FormatError::FecTooFewAvailableShards));
+    assert_files(partial_dest.path(), &[("healthy.txt", healthy)]);
+
+    let selected_dest = tempfile::tempdir().unwrap();
+    let selected = salvage.extract_to(selected_dest.path(), &["healthy.txt".to_owned()], restore_content()).unwrap();
+    assert_eq!(selected.extraction.operation_outcome, OperationOutcome::Complete);
+    assert_eq!(selected.restored_requested_entries, 1);
+    assert!(selected.extraction.entry_outcomes.is_empty());
+    assert_files(selected_dest.path(), &[("healthy.txt", healthy)]);
+
+    let mixed_dest = tempfile::tempdir().unwrap();
+    let mixed = salvage.extract_to(mixed_dest.path(), &["damaged.bin".to_owned(), "healthy.txt".to_owned()], restore_content()).unwrap();
+    assert_eq!(mixed.extraction.operation_outcome, OperationOutcome::Partial);
+    assert_eq!(mixed.restored_requested_entries, 1);
+    assert_eq!(mixed.extraction.entry_outcomes.len(), 1);
+    assert_eq!(mixed.extraction.entry_outcomes[0].archive_path, "damaged.bin");
+    assert_files(mixed_dest.path(), &[("healthy.txt", healthy)]);
+}
+
+#[test]
+fn salvage_combines_missing_volume_and_surviving_payload_rot() {
+    let payload = noise(100_000, 912);
+    let options = WriterOptions { stripe_width: 6, volume_loss_tolerance: 2, bit_rot_buffer_pct: 5, envelope_target_size: 32768, ..writer_options() };
+    let archive = write_archive(&[RegularFile::new("payload.bin", &payload)], &key(), options).unwrap();
+    assert!(archive.volumes.len() > 2, "fixture must span several volumes");
+    let lost_volume = 4;
+    assert!(lost_volume < archive.volumes.len());
+    let mut survivors = Vec::new();
+    let mut damaged_survivor = None;
+    for (index, mut volume) in archive.volumes.into_iter().enumerate() {
+        if index == lost_volume {
+            continue;
+        }
+        if damaged_survivor.is_none() {
+            if let Some((offset, _)) = records(&volume, 4096).into_iter().find(|(_, record)| record.kind == BlockKind::PayloadData) {
+                volume[offset + 16] ^= 0x55;
+                damaged_survivor = Some(index);
+            }
+        }
+        survivors.push(volume);
+    }
+    assert_ne!(damaged_survivor, Some(lost_volume));
+    let strict = open_seekable_archive_volumes(survivors.clone(), &key());
+    strict.unwrap().verify().unwrap();
+
+    let salvage = SalvageArchive::open(survivors, &key(), ReaderOptions::default()).unwrap();
+    assert_eq!(salvage.volume_report().missing_volume_indexes, [lost_volume as u32]);
+    let dest = tempfile::tempdir().unwrap();
+    let report = salvage.extract_to(dest.path(), &[], restore_content()).unwrap();
+    assert_eq!(report.extraction.operation_outcome, OperationOutcome::Complete);
+    assert_eq!(report.restored_requested_entries, 1);
+    assert_files(dest.path(), &[("payload.bin", &payload)]);
+}
+
+#[test]
+fn salvage_tolerates_parity_rot_but_rejects_data_and_parity_rot_together() {
+    let payload = noise(48 * 1024, 313);
+    let archive = write_archive(&[RegularFile::new("payload.bin", &payload)], &key(), WriterOptions { bit_rot_buffer_pct: 5, ..writer_options() }).unwrap();
+    let slots = records(&archive.bytes, 4096);
+    let (data_offset, parity_offset) = slots
+        .windows(2)
+        .find_map(|pair| (pair[0].1.kind == BlockKind::PayloadData && pair[1].1.kind == BlockKind::PayloadParity).then_some((pair[0].0, pair[1].0)))
+        .expect("fixture needs adjacent payload data and parity");
+
+    let mut parity_rot = archive.bytes.clone();
+    parity_rot[parity_offset + 16] ^= 0x55;
+    let salvage = SalvageArchive::open(vec![parity_rot], &key(), ReaderOptions::default()).unwrap();
+    let dest = tempfile::tempdir().unwrap();
+    let report = salvage.extract_to(dest.path(), &[], restore_content()).unwrap();
+    assert_eq!(report.extraction.operation_outcome, OperationOutcome::Complete);
+    assert_files(dest.path(), &[("payload.bin", &payload)]);
+
+    let mut two_erasures = archive.bytes;
+    two_erasures[data_offset + 16] ^= 0x55;
+    two_erasures[parity_offset + 16] ^= 0x55;
+    let salvage = SalvageArchive::open(vec![two_erasures], &key(), ReaderOptions::default()).unwrap();
+    let failed_dest = tempfile::tempdir().unwrap();
+    let report = salvage.extract_to(failed_dest.path(), &[], restore_content()).unwrap();
+    assert_eq!(report.extraction.operation_outcome, OperationOutcome::Failed);
+    assert_eq!(report.restored_requested_entries, 0);
+    assert_eq!(report.extraction.entry_outcomes[0].format_error, Some(FormatError::FecTooFewAvailableShards));
+    assert_files(failed_dest.path(), &[]);
+}
+
+#[test]
+fn salvage_extracts_authenticated_entries_without_claiming_root_auth_verification() {
+    let payload = b"payload is authenticated independently of RootAuth";
+    let archive = write_archive_with_root_auth(
+        &[RegularFile::new("signed.txt", payload)],
+        &key(),
+        writer_options(),
+        RootAuthWriterConfig { authenticator_id: 0x7777, signer_identity_type: 1, signer_identity: b"test signer", authenticator_value_length: 32 },
+        |request| Ok(request.archive_root.to_vec()),
+    )
+    .unwrap();
+
+    let opened = open_seekable_archive(archive.bytes.clone(), &key()).unwrap();
+    assert_eq!(opened.verify_root_auth_with(|_, _| Ok(false)).unwrap_err(), FormatError::InvalidArchive("root-auth authenticator verification failed"));
+
+    let salvage = SalvageArchive::open(vec![archive.bytes], &key(), ReaderOptions::default()).unwrap();
+    let dest = tempfile::tempdir().unwrap();
+    let report = salvage.extract_to(dest.path(), &[], restore_content()).unwrap();
+    assert_eq!(report.extraction.operation_outcome, OperationOutcome::Complete);
+    assert_files(dest.path(), &[("signed.txt", payload)]);
 }
 
 #[test]
