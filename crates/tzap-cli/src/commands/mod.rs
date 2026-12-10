@@ -135,6 +135,12 @@ pub(crate) struct RecipientWrapOpenStats {
     pub(crate) candidate_count: usize,
 }
 
+#[derive(Default)]
+pub(crate) struct RepairedArchiveSet {
+    pub(crate) outputs: Vec<RepairedArchiveOutput>,
+    pub(crate) verified_volumes: Vec<String>,
+}
+
 pub(crate) struct RepairedArchiveOutput {
     pub(crate) path: String,
     pub(crate) volume_index: u32,
@@ -181,12 +187,12 @@ pub(crate) fn write_repaired_archive_copies<F>(
     opened: &OpenedArchive,
     repair_plan: &ArchiveRepairPlan<'_>,
     mut verify_candidate_set: F,
-) -> Result<Vec<RepairedArchiveOutput>>
+) -> Result<RepairedArchiveSet>
 where
     F: FnMut(&[String]) -> Result<()>,
 {
     if repair_plan.is_empty() {
-        return Ok(Vec::new());
+        return Ok(RepairedArchiveSet::default());
     }
 
     let source_by_volume = volumes.iter().map(|volume| (volume.volume_index, &volume.source)).collect::<BTreeMap<_, _>>();
@@ -239,16 +245,12 @@ where
             }
             return Err(error.error).with_context(|| format!("failed to publish fixed output {}", output_path.display()));
         }
-        outputs.push(RepairedArchiveOutput {
-            path: output_path.to_string_lossy().into_owned(),
-            volume_index,
-            repaired_block_count,
-            repaired_metadata_region_count,
-            reconstructed,
-        });
+        let path = output_path.to_string_lossy().into_owned();
+        candidate_paths[volume_index as usize] = path.clone();
+        outputs.push(RepairedArchiveOutput { path, volume_index, repaired_block_count, repaired_metadata_region_count, reconstructed });
     }
 
-    Ok(outputs)
+    Ok(RepairedArchiveSet { outputs, verified_volumes: candidate_paths })
 }
 
 pub(crate) fn fixed_archive_volume_output_path(input: &str, stripe_width: u32, volume_index: u32) -> Result<PathBuf> {

@@ -759,6 +759,7 @@ fn cli_verify_write_repaired_reconstructs_and_verifies_missing_volume() {
         .args(["verify", "--keyfile", keyfile.to_str().unwrap(), "--write-repaired", volume_0.to_str().unwrap(), volume_2.to_str().unwrap()])
         .assert()
         .success()
+        .stdout(predicate::str::contains("Verified volume set"))
         .stdout(predicate::str::contains("reconstructed volume"))
         .stdout(predicate::str::contains("striped.fixed.vol001.tzap"));
 
@@ -781,9 +782,12 @@ fn cli_verify_write_repaired_reconstructs_and_verifies_missing_volume() {
     assert_eq!(repaired_outputs[0].get("reconstructed").and_then(Value::as_bool), Some(true));
     assert_eq!(repaired_outputs[0].get("volume_index").and_then(Value::as_u64), Some(1));
 
+    let verified_paths = value["verified_repair_volumes"].as_array().unwrap().iter().map(|path| path.as_str().unwrap()).collect::<Vec<_>>();
+    assert_eq!(verified_paths, [volume_0.to_str().unwrap(), fixed_1.to_str().unwrap(), volume_2.to_str().unwrap()]);
     Command::cargo_bin("tzap")
         .unwrap()
-        .args(["verify", "--keyfile", keyfile.to_str().unwrap(), volume_0.to_str().unwrap(), fixed_1.to_str().unwrap(), volume_2.to_str().unwrap()])
+        .args(["verify", "--keyfile", keyfile.to_str().unwrap()])
+        .args(verified_paths)
         .assert()
         .success()
         .stdout(predicate::str::contains("(3 volume(s), 1 file(s))"));

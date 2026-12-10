@@ -39,6 +39,16 @@ pub struct SalvageExtractionReport {
     pub restored_requested_entries: usize,
 }
 
+impl SalvageExtractionReport {
+    /// Whether a destination collision or output error blocked an entry.
+    pub fn has_destination_failure(&self) -> bool {
+        self.extraction
+            .entry_outcomes
+            .iter()
+            .any(|entry| matches!(entry.format_error, Some(FormatError::UnsafeOverwrite | FormatError::FilesystemExtractionFailed(_))))
+    }
+}
+
 /// Filesystem salvage of an encrypted, seekable archive.
 ///
 /// Salvage can attempt recovery beyond the archive's volume-loss tolerance.

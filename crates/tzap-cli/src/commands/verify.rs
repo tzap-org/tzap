@@ -347,7 +347,7 @@ pub(crate) fn run_verify(quiet: bool, args: VerifyArgs) -> Result<()> {
                 };
                 emit_entry_metadata_diagnostics(quiet, &entries)?;
             }
-            let repaired_outputs = if write_repaired {
+            let repair = if write_repaired {
                 let repair_result = opened.repair_plan().context("failed to prepare archive repair plan").and_then(|repair_plan| {
                     write_repaired_archive_copies(&opened_selection.volumes, &opened, &repair_plan, |candidate_paths| {
                         let candidate_selection = ArchiveInputSelection { paths: candidate_paths.to_vec(), autodiscovered: false };
@@ -369,7 +369,7 @@ pub(crate) fn run_verify(quiet: bool, args: VerifyArgs) -> Result<()> {
                     }
                 }
             } else {
-                Vec::new()
+                RepairedArchiveSet::default()
             };
             if json {
                 let mut payload = json!({
@@ -404,7 +404,8 @@ pub(crate) fn run_verify(quiet: bool, args: VerifyArgs) -> Result<()> {
                     payload["metadata"] = metadata_verification_json(report);
                 }
                 if write_repaired {
-                    payload["repaired_outputs"] = json!(repaired_outputs
+                    payload["repaired_outputs"] = json!(repair
+                        .outputs
                         .iter()
                         .map(|output| json!({
                             "path": output.path.clone(),
@@ -414,6 +415,9 @@ pub(crate) fn run_verify(quiet: bool, args: VerifyArgs) -> Result<()> {
                             "reconstructed": output.reconstructed,
                         }))
                         .collect::<Vec<_>>());
+                    if !repair.verified_volumes.is_empty() {
+                        payload["verified_repair_volumes"] = json!(repair.verified_volumes);
+                    }
                 }
                 println!("{}", serde_json::to_string(&payload).context("failed to encode verify output as JSON")?);
                 return Ok(());
@@ -441,10 +445,10 @@ pub(crate) fn run_verify(quiet: bool, args: VerifyArgs) -> Result<()> {
                 emit_metadata_verification_stdout(quiet, report)?;
             }
             if write_repaired {
-                if repaired_outputs.is_empty() {
+                if repair.outputs.is_empty() {
                     emit_success_stdout(quiet, "no fixed output written; no recoverable damage found")?;
                 } else {
-                    for output in repaired_outputs {
+                    for output in repair.outputs {
                         emit_success_stdout(
                             quiet,
                             &format!(
@@ -455,6 +459,10 @@ pub(crate) fn run_verify(quiet: bool, args: VerifyArgs) -> Result<()> {
                                 if output.reconstructed { ", reconstructed volume" } else { "" }
                             ),
                         )?;
+                    }
+                    emit_success_stdout(quiet, "Verified volume set. Pass these paths explicitly to verify the repaired archive:")?;
+                    for path in repair.verified_volumes {
+                        emit_success_stdout(quiet, &format!("  {path}"))?;
                     }
                 }
             }

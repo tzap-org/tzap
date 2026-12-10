@@ -1480,8 +1480,14 @@ impl OpenedArchive {
             let reader = Arc::new(reader) as Arc<dyn ArchiveReadAt>;
             let input = reader.len().and_then(|len| {
                 let parsed = parse(reader.clone(), len)?;
-                if let Some((primary_header, _)) = &rejected_primary {
-                    validate_volume_set_identity(primary_header, &parsed.volume_header)?;
+                let discovery_identity = rejected_primary
+                    .as_ref()
+                    .map(|(header, _)| header)
+                    .or_else(|| first.as_ref().map(|volume: &ParsedSeekableReadAtVolume| &volume.volume_header));
+                if discovered {
+                    if let Some(identity) = discovery_identity {
+                        validate_volume_set_identity(identity, &parsed.volume_header)?;
+                    }
                 }
                 Ok((len, parsed))
             });
@@ -1494,13 +1500,13 @@ impl OpenedArchive {
                         // authorizing the primary as part of the volume set.
                         let header = discovery_header_hint(reader.as_ref()).ok_or(FormatError::UnidentifiedDiscoveryPrimary)?;
                         rejected_primary = Some((header, cause));
-                    } else if mode == SeekableVolumeMode::Salvage
-                        && sibling_key_failure.is_none()
+                    } else if sibling_key_failure.is_none()
                         && matches!(
                             crate::recovery::classify_recovery_error(&cause),
                             crate::recovery::RecoveryErrorKind::PasswordRequired
                                 | crate::recovery::RecoveryErrorKind::RecipientKeyRequired
                                 | crate::recovery::RecoveryErrorKind::HeaderAuthentication
+                                | crate::recovery::RecoveryErrorKind::KeySourceMismatch
                         )
                         && rejected_primary.as_ref().is_some_and(|(primary, _)| {
                             discovery_header_hint(reader.as_ref()).is_some_and(|header| validate_volume_set_identity(primary, &header).is_ok())

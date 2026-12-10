@@ -430,6 +430,8 @@ Useful flags:
   reopen, full content verification, and requested RootAuth verification. If
   complete repair is not possible, the command fails without fixed output. See
   [repaired copies](tzap-operational-boundaries.md#verify-repaired-copies).
+  When fixed volumes are written, use all paths in the printed verified volume
+  set or the JSON `verified_repair_volumes` array together.
 - `--bootstrap`: bootstrap sidecar path
 - `--jobs`: worker count for reader CPU work; defaults to the logical CPU count
   reported by the operating system

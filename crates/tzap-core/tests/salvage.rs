@@ -400,6 +400,26 @@ fn salvage_rejects_wrong_keys_conflicting_volumes_and_plaintext() {
     }
 }
 
+#[test]
+fn salvage_skips_a_foreign_autodiscovered_sibling_even_if_its_volume_index_matches() {
+    let options = WriterOptions { stripe_width: 2, ..writer_options() };
+    let archive = write_archive(&[RegularFile::new("sample.txt", b"selected archive")], &key(), options).unwrap();
+    let foreign = write_archive(&[RegularFile::new("foreign.txt", b"foreign archive")], &key(), options).unwrap();
+    let readers = vec![archive.volumes[0].clone(), foreign.volumes[0].clone(), archive.volumes[1].clone()];
+    let key = key();
+    let opened = SalvageArchive::open_with_key(
+        tzap_core::reader::SeekableVolumeInputs::from_discovery(readers),
+        tzap_core::reader::SeekableArchiveKey::MasterKey(&key),
+        ReaderOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(opened.volume_report().rejected[0].input_index, 1);
+    assert_eq!(opened.volume_report().rejected[0].cause, FormatError::InvalidArchive("mixed archive or session IDs in volume set"));
+    let destination = tempfile::tempdir().unwrap();
+    opened.extract_to(destination.path(), &[], restore_content()).unwrap();
+    assert_files(destination.path(), &[("sample.txt", b"selected archive")]);
+}
+
 #[cfg(not(any(windows, target_os = "linux")))]
 #[test]
 fn salvage_keeps_restoring_after_a_member_is_refused_by_policy() {
